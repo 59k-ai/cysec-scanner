@@ -3,34 +3,34 @@
   "entries": [
     {
       "path": "data/oui/mam.csv",
-      "sha256": "851bf9764e0e93446ce7e46a946be6dd03a3f3919713279253b4ff18bd55adc6",
+      "sha256": "f4150499b1b62c786adaa93ff59adecb5929a37422931e9b73a9b8c5b3155044",
       "license": "NOASSERTION",
       "license_note": "IEEE non-assertion of copyright; redistribution unrestricted",
       "provenance_url": "https://standards-oui.ieee.org/oui28/mam.csv",
-      "upstream_snapshot": "2026-11-01",
-      "fetch_date": "2026-11-01",
+      "upstream_snapshot": "2026-12-01",
+      "fetch_date": "2026-12-01",
       "registry_block": "MA-M",
       "prefix_bits": 28
     },
     {
       "path": "data/oui/oui.csv",
-      "sha256": "d25109d804d5b35bc81072b7e5fa7a43b759d7833a0d8535a039813c35f730bf",
+      "sha256": "426779cb809ddfd7bbec5de7321f6cb4dff20428b9e6175dda4f2e607c23c491",
       "license": "NOASSERTION",
       "license_note": "IEEE non-assertion of copyright; redistribution unrestricted",
       "provenance_url": "https://standards-oui.ieee.org/oui/oui.csv",
-      "upstream_snapshot": "2026-11-01",
-      "fetch_date": "2026-11-01",
+      "upstream_snapshot": "2026-12-01",
+      "fetch_date": "2026-12-01",
       "registry_block": "MA-L",
       "prefix_bits": 24
     },
     {
       "path": "data/oui/oui36.csv",
-      "sha256": "17c6a833382ed29499c4658b5988961d40bbb10ddae2cd27fb0d418341590272",
+      "sha256": "134699f9baaf4ec66cf661a84eac5cc21647038347a06aca0b65d99f80baf492",
       "license": "NOASSERTION",
       "license_note": "IEEE non-assertion of copyright; redistribution unrestricted",
       "provenance_url": "https://standards-oui.ieee.org/oui36/oui36.csv",
-      "upstream_snapshot": "2026-11-01",
-      "fetch_date": "2026-11-01",
+      "upstream_snapshot": "2026-12-01",
+      "fetch_date": "2026-12-01",
       "registry_block": "MA-S",
       "prefix_bits": 36
     },
