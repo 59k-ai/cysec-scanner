@@ -5,6 +5,7 @@ package scanner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"strings"
@@ -159,5 +160,111 @@ func TestCheckScopeOverrideDecision(t *testing.T) {
 	}
 	if !reflect.DeepEqual(d, want) {
 		t.Errorf("decision = %+v, want %+v", d, want)
+	}
+}
+
+// v8JSON is the payload as the CLI and the Collector put it on the wire.
+func v8JSON(t *testing.T, pl payload.Payload) string {
+	t.Helper()
+	b, err := json.Marshal(pl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// TestRunRecordsTheScopeDecision proves Run hands the accepted scope decision to
+// its caller on the returned payload (for a payload v9 emitter), on a run that was
+// cancelled before any stage too, when scan_metadata is still null, and that the v8
+// output never carries it.
+func TestRunRecordsTheScopeDecision(t *testing.T) {
+	cases := []struct {
+		name     string
+		local    []string
+		cfg      Config
+		want     []string
+		override bool
+	}{
+		{
+			name: "private, canonical, de-duplicated",
+			cfg:  Config{CIDRs: []string{"192.168.1.7/24", "10.0.0.0/8", "192.168.1.0/24"}},
+			want: []string{"192.168.1.0/24", "10.0.0.0/8"},
+		},
+		{
+			name: "private with the override flag: not used",
+			cfg:  Config{CIDRs: []string{"10.0.0.0/24"}, AllowPublicScope: true},
+			want: []string{"10.0.0.0/24"},
+		},
+		{
+			name:     "public with the override: used",
+			cfg:      Config{CIDRs: []string{"10.0.0.0/24", "198.51.100.0/24"}, AllowPublicScope: true},
+			want:     []string{"10.0.0.0/24", "198.51.100.0/24"},
+			override: true,
+		},
+		{
+			name:  "auto-detected",
+			local: []string{"192.168.1.0/24"},
+			want:  []string{"192.168.1.0/24"},
+		},
+		{
+			name: "nothing scannable",
+			cfg:  Config{CIDRs: []string{"not-a-cidr"}},
+			want: []string{},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.local != nil {
+				withLocalNetworks(t, tc.local)
+			}
+			pl, err := Run(cancelledCtx(), tc.cfg, nil)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Run err = %v, want context.Canceled", err)
+			}
+			if pl.ScanScope == nil {
+				t.Fatal("ScanScope is nil on an accepted run")
+			}
+			if pl.ScanScope.AuthorisedScope == nil || !reflect.DeepEqual(pl.ScanScope.AuthorisedScope, tc.want) {
+				t.Errorf("AuthorisedScope = %#v, want %#v", pl.ScanScope.AuthorisedScope, tc.want)
+			}
+			if pl.ScanScope.ScopeOverrideUsed != tc.override {
+				t.Errorf("ScopeOverrideUsed = %t, want %t", pl.ScanScope.ScopeOverrideUsed, tc.override)
+			}
+			// No stage ran, so the v8 block stays null: the record must not change that.
+			if pl.ScanMetadata != nil {
+				t.Errorf("ScanMetadata = %+v, want nil before the fingerprint stage", pl.ScanMetadata)
+			}
+			out := v8JSON(t, pl)
+			if !strings.Contains(out, `"scan_metadata":null`) {
+				t.Errorf("v8 output lost scan_metadata null: %s", out)
+			}
+			for _, key := range []string{"authorised_scope", "scope_override_used"} {
+				if strings.Contains(out, key) {
+					t.Errorf("v8 output carries %q: %s", key, out)
+				}
+			}
+		})
+	}
+}
+
+// TestRunCompletedRecordsTheScopeDecision covers a completed run, which also
+// carries the fingerprint-database versions in scan_metadata.
+func TestRunCompletedRecordsTheScopeDecision(t *testing.T) {
+	pl, err := Run(context.Background(), Config{CIDRs: testScope, AllowPublicScope: true}, nil)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	want := &payload.ScanScope{AuthorisedScope: []string{"192.0.2.1/32"}, ScopeOverrideUsed: true}
+	if !reflect.DeepEqual(pl.ScanScope, want) {
+		t.Errorf("ScanScope = %+v, want %+v", pl.ScanScope, want)
+	}
+	if pl.ScanMetadata == nil {
+		t.Fatal("ScanMetadata nil after a completed run")
+	}
+	out := v8JSON(t, pl)
+	for _, key := range []string{"authorised_scope", "scope_override_used"} {
+		if strings.Contains(out, key) {
+			t.Errorf("v8 output carries %q", key)
+		}
 	}
 }
