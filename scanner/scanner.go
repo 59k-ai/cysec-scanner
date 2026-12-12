@@ -125,7 +125,8 @@ type namedStage struct {
 // Scope guard (external review F4): before anything else Run calls CheckScope
 // and returns the zero payload and a *ScopeError (errors.Is ErrScopeNotPrivate)
 // for a non-private scope unless cfg.AllowPublicScope is set; a refused run
-// emits no event and runs no stage.
+// emits no event and runs no stage. A completed or cancelled run carries the
+// accepted decision in payload.ScanScope, which v8 output never contains.
 func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, error) {
 	decision, err := CheckScope(cfg.CIDRs, cfg.AllowPublicScope)
 	if err != nil {
@@ -220,6 +221,7 @@ func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, e
 			st.SetScanStatus(payload.ScanStatusCancelled)
 			pl := st.Payload()
 			pl.Normalize()
+			pl.ScanScope = scanScopeOf(decision)
 			return pl, runErr
 		}
 		return payload.Payload{}, runErr
@@ -227,7 +229,17 @@ func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, e
 
 	pl := st.Payload()
 	pl.Normalize()
+	pl.ScanScope = scanScopeOf(decision)
 	return pl, nil
+}
+
+// scanScopeOf copies the accepted scope decision onto the payload's in-process
+// record (never marshalled into v8 output).
+func scanScopeOf(d ScopeDecision) *payload.ScanScope {
+	return &payload.ScanScope{
+		AuthorisedScope:   append([]string{}, d.Authorised...),
+		ScopeOverrideUsed: d.OverrideUsed,
+	}
 }
 
 // isCancel reports whether err is a context cancellation or deadline.

@@ -75,8 +75,12 @@ one of them, so 10.0.0.0/7 is refused.
   and the final `payload written` line carries `authorised_scope` and
   `scope_override_used`. Library consumers set `scanner.Config.AllowPublicScope`;
   `scanner.CheckScope` returns the same decision for logging before a run.
-- The evidence payload does not record the scope yet. Keep the stderr log with
-  the payload if you need a record of what was authorised.
+- The v8 evidence payload the CLI writes does not record the scope: v8 has no
+  field for it. Keep the stderr log with the payload if you need a record of
+  what was authorised. Library consumers get the decision on the returned
+  value as `payload.Payload.ScanScope` (never marshalled into v8 output); payload
+  schema v9 carries it as `scan_metadata.authorised_scope` and
+  `scan_metadata.scope_override_used`.
 
 ## Install on Windows
 
