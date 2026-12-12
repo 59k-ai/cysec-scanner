@@ -81,6 +81,13 @@ one of them, so 10.0.0.0/7 is refused.
   value as `payload.Payload.ScanScope` (never marshalled into v8 output); payload
   schema v9 carries it as `scan_metadata.authorised_scope` and
   `scan_metadata.scope_override_used`.
+- `authorised_scope` records what the guard authorised, not what was swept.
+  Discovery probes IPv4 only, so an IPv6 entry such as fe80::/10 or fc00::/7
+  can be authorised and recorded but is never probed. Do not read the record
+  as swept coverage.
+- The scope is resolved once. Without `--cidr`, discovery sweeps the
+  auto-detected prefixes the guard checked; an interface that comes up after
+  the check is not swept.
 
 ## Install on Windows
 

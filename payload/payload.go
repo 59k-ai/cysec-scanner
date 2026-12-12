@@ -73,7 +73,9 @@ type Payload struct {
 	// ScanScope is the scan scope guard decision of the run. It is NOT part of
 	// the v8 wire mirror: the json:"-" tag keeps it out of every marshalled
 	// payload, so v8 output is byte-identical with or without it, and a decoded
-	// document never sets it. See ScanScope.
+	// document never sets it. It records what the guard authorised, not what
+	// discovery swept (IPv6 entries are authorised but never probed). See
+	// ScanScope.
 	ScanScope *ScanScope `json:"-"`
 }
 
@@ -85,6 +87,10 @@ type Payload struct {
 // (JSON null) until the fingerprint stage runs, and a run cancelled before that
 // stage still has a scope decision to report. nil means no decision was taken
 // (the zero payload of a refused or failed run, or a hand-built payload).
+//
+// The record means "authorised by the scope guard", not "swept coverage":
+// discovery probes IPv4 only, so an IPv6 entry (fe80::/10, fc00::/7, ::1) can
+// be authorised and recorded here without ever being probed.
 type ScanScope struct {
 	// AuthorisedScope is every prefix the run was allowed to probe, canonical
 	// (masked; an IPv4-mapped IPv6 entry unmapped), de-duplicated, in input
