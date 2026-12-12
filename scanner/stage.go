@@ -26,6 +26,10 @@ type ScanContext struct {
 	// the start of Run (ENG-06), surfaced read-only. It is a value, not a pointer:
 	// a stage cannot mutate the detected truth.
 	Capabilities capabilities.Capabilities
+	// scope is the discovery scope the scan scope guard approved for this run.
+	// DefaultStages' discovery stage sweeps it, so appending that stage as an
+	// extra stage cannot bypass the guard by auto-detecting again.
+	scope []string
 }
 
 // Assets returns a snapshot copy of the accumulated assets. The copy is shallow:

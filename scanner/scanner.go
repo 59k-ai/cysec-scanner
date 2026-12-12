@@ -21,7 +21,6 @@ import (
 	"strings"
 
 	"github.com/59k-ai/cysec-scanner/internal/capabilities"
-	"github.com/59k-ai/cysec-scanner/internal/discovery"
 	"github.com/59k-ai/cysec-scanner/internal/fingerprint"
 	"github.com/59k-ai/cysec-scanner/internal/netutil"
 	"github.com/59k-ai/cysec-scanner/internal/portscan"
@@ -78,10 +77,12 @@ type Config struct {
 // appends it via Config.ExtraStages. The returned stages carry curated default
 // options; Run builds its own default closures from Config and does not call
 // this — DefaultStages is the public, inspectable statement of the default order.
+// Its discovery stage sweeps the scope the run's guard approved, never a fresh
+// auto-detect.
 func DefaultStages() []Stage {
 	return []Stage{
 		func(ctx context.Context, sc *ScanContext) error {
-			return discovery.Run(ctx, sc.st, sc.Capabilities, nil)
+			return discoveryRun(ctx, sc.st, sc.Capabilities, sc.scope)
 		},
 		func(ctx context.Context, sc *ScanContext) error {
 			return portscan.Run(ctx, sc.st, sc.Capabilities, portscan.Options{
@@ -125,16 +126,26 @@ type namedStage struct {
 // Scope guard (external review F4): before anything else Run calls CheckScope
 // and returns the zero payload and a *ScopeError (errors.Is ErrScopeNotPrivate)
 // for a non-private scope unless cfg.AllowPublicScope is set; a refused run
-// emits no event and runs no stage. A completed or cancelled run carries the
+// emits no event and runs no stage. The scope is resolved once: an
+// auto-detected scope is swept as the decision's resolved prefixes, never
+// re-enumerated after the check. A completed or cancelled run carries the
 // accepted decision in payload.ScanScope, which v8 output never contains.
 func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, error) {
 	decision, err := CheckScope(cfg.CIDRs, cfg.AllowPublicScope)
 	if err != nil {
 		return payload.Payload{}, err
 	}
+	// Discovery sweeps exactly what the guard approved. An explicit scope is
+	// passed through as given (the guard checked those very tokens); an
+	// auto-detected scope is the decision's resolved prefixes, so discovery
+	// never re-enumerates interfaces after the check (F4 TOCTOU).
+	scope := cfg.CIDRs
+	if decision.AutoDetected {
+		scope = append([]string{}, decision.Authorised...)
+	}
 	caps := capabilities.Detect()
 	st := scanstate.New(fullPayloadType, collectorVersion)
-	sc := &ScanContext{st: st, Capabilities: caps}
+	sc := &ScanContext{st: st, Capabilities: caps, scope: scope}
 
 	ports := cfg.Ports
 	if len(ports) == 0 {
@@ -143,7 +154,7 @@ func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, e
 
 	stages := []namedStage{
 		{"discovery", func(ctx context.Context) error {
-			return discovery.Run(ctx, st, caps, cfg.CIDRs)
+			return discoveryRun(ctx, st, caps, scope)
 		}},
 		{"port", func(ctx context.Context) error {
 			return portscan.Run(ctx, st, caps, portscan.Options{Tier: portscan.ResolveTier(cfg.Timing), Ports: ports})

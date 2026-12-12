@@ -6,6 +6,7 @@ package scanner
 import (
 	"errors"
 
+	"github.com/59k-ai/cysec-scanner/internal/discovery"
 	"github.com/59k-ai/cysec-scanner/internal/netutil"
 	"github.com/59k-ai/cysec-scanner/internal/scope"
 )
@@ -13,6 +14,10 @@ import (
 // localNetworks resolves the auto-detected scope; a package var so tests can
 // substitute a fixed answer without touching host interfaces.
 var localNetworks = netutil.LocalLANNetworks
+
+// discoveryRun is the discovery stage body; a package var so tests can observe
+// the scope it is handed. It never re-resolves the scope (discovery.RunScope).
+var discoveryRun = discovery.RunScope
 
 // ErrScopeNotPrivate is matched (via errors.Is) by every refusal of the scan
 // scope guard.

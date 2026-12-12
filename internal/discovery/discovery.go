@@ -91,14 +91,28 @@ type hostEntry struct {
 }
 
 // Run resolves the scope, sweeps it, and writes one base AssetItem per live host
-// into the accumulator. It returns nil on an empty or fully-degraded sweep: zero
-// live hosts still yields a complete, strict-valid v5 payload (ENG-06).
+// into the accumulator. An empty cidrs list falls back to the local networks.
+// It returns nil on an empty or fully-degraded sweep: zero live hosts still
+// yields a complete, strict-valid v5 payload (ENG-06).
+//
+// Run performs no scope check. The scanner engine calls RunScope with the
+// scope its guard approved instead, so the auto-detect fallback here is never
+// reached on a guarded run.
 func Run(ctx context.Context, st *scanstate.ScanState, caps capabilities.Capabilities, cidrs []string) error {
 	scope := cidrs
 	if len(scope) == 0 {
 		scope = localNetworks()
 	}
+	return RunScope(ctx, st, caps, scope)
+}
 
+// RunScope is Run over exactly scope: it never consults the local interfaces
+// to pick what to sweep, and an empty scope sweeps nothing. The scan scope
+// guard resolves an auto-detected scope once and hands the approved prefixes
+// here, so an interface that appears between the check and the sweep cannot
+// widen the swept set (external review F4, TOCTOU). Tokens the sweep cannot
+// parse (IPv6 prefixes, malformed entries) are skipped.
+func RunScope(ctx context.Context, st *scanstate.ScanState, caps capabilities.Capabilities, scope []string) error {
 	// The sweep selects its live path from caps; a fully-degraded host (no
 	// unprivileged ICMP socket and no system ping) yields zero hosts, not an
 	// error. The rest of Run tolerates an empty result and still produces a
