@@ -816,3 +816,44 @@ func TestRunScopeSelection(t *testing.T) {
 		})
 	}
 }
+
+// TestRunScopeNeverReEnumerates proves RunScope sweeps exactly the scope it is
+// handed and never falls back to the local networks, not even for an empty
+// scope. The scanner passes the guard-approved scope here so interfaces that
+// change after the scope check cannot widen the sweep (external review F4).
+func TestRunScopeNeverReEnumerates(t *testing.T) {
+	origSweep, origARP, origLocal := sweepHosts, arpTable, localNetworks
+	defer func() { sweepHosts, arpTable, localNetworks = origSweep, origARP, origLocal }()
+
+	var swept []string
+	sweepCalls := 0
+	sweepHosts = func(_ context.Context, cidrs []string, _ capabilities.Capabilities, _ netutil.PingFunc) []netutil.SweepResult {
+		sweepCalls++
+		swept = cidrs
+		return nil
+	}
+	arpTable = func() map[string]string { return map[string]string{} }
+	localNetworks = func() []string { return []string{"198.51.100.0/24"} }
+
+	for _, tc := range []struct {
+		name  string
+		scope []string
+	}{
+		{"explicit scope", []string{"192.168.1.0/24"}},
+		{"empty scope sweeps nothing", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			swept, sweepCalls = nil, 0
+			st := scanstate.New("full", "engine/test")
+			if err := RunScope(context.Background(), st, capabilities.Capabilities{}, tc.scope); err != nil {
+				t.Fatalf("RunScope: %v", err)
+			}
+			if sweepCalls != 1 {
+				t.Fatalf("sweep calls = %d, want 1", sweepCalls)
+			}
+			if !slices.Equal(swept, tc.scope) {
+				t.Fatalf("swept %v, want exactly %v (no local-network fallback)", swept, tc.scope)
+			}
+		})
+	}
+}

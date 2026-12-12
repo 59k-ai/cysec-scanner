@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/59k-ai/cysec-scanner/internal/capabilities"
+	"github.com/59k-ai/cysec-scanner/internal/scanstate"
 	"github.com/59k-ai/cysec-scanner/payload"
 	"github.com/59k-ai/cysec-scanner/progress"
 )
@@ -266,5 +268,82 @@ func TestRunCompletedRecordsTheScopeDecision(t *testing.T) {
 		if strings.Contains(out, key) {
 			t.Errorf("v8 output carries %q", key)
 		}
+	}
+}
+
+// withShiftingLocalNetworks makes the auto-detect seam answer first on the
+// first call and then on every later call, modelling an interface that comes
+// up between the scope check and the sweep.
+func withShiftingLocalNetworks(t *testing.T, first, then []string) {
+	t.Helper()
+	prev := localNetworks
+	calls := 0
+	localNetworks = func() []string {
+		calls++
+		if calls == 1 {
+			return first
+		}
+		return then
+	}
+	t.Cleanup(func() { localNetworks = prev })
+}
+
+// captureDiscovery replaces the discovery seam and records every scope it is
+// handed; the real sweep never runs.
+func captureDiscovery(t *testing.T) *[][]string {
+	t.Helper()
+	prev := discoveryRun
+	var got [][]string
+	discoveryRun = func(_ context.Context, _ *scanstate.ScanState, _ capabilities.Capabilities, scope []string) error {
+		got = append(got, append([]string{}, scope...))
+		return nil
+	}
+	t.Cleanup(func() { discoveryRun = prev })
+	return &got
+}
+
+// TestRunDiscoverySweepsOnlyCheckedScope proves the discovery stage receives
+// exactly the scope the guard approved and never re-enumerates interfaces
+// after the check (TOCTOU, external review F4 follow-up). The built-in stage
+// and DefaultStages' discovery appended as an extra stage must agree.
+func TestRunDiscoverySweepsOnlyCheckedScope(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		first, then []string
+		cidrs       []string
+		allowPublic bool
+		want        []string
+	}{
+		{"auto private, public appears later", []string{"192.168.1.0/24"}, []string{"192.168.1.0/24", "203.0.113.0/24"}, nil, false, []string{"192.168.1.0/24"}},
+		{"auto public with override, other public later", []string{"203.0.113.0/24"}, []string{"8.8.8.0/24"}, nil, true, []string{"203.0.113.0/24"}},
+		{"auto empty, network appears later", nil, []string{"203.0.113.0/24"}, nil, false, []string{}},
+		{"explicit scope passes through", []string{"203.0.113.0/24"}, []string{"8.8.8.0/24"}, []string{"10.0.0.1/32", "bogus"}, false, []string{"10.0.0.1/32", "bogus"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withShiftingLocalNetworks(t, tc.first, tc.then)
+			got := captureDiscovery(t)
+			cfg := Config{
+				CIDRs:            tc.cidrs,
+				AllowPublicScope: tc.allowPublic,
+				ExtraStages:      []Stage{DefaultStages()[0]},
+			}
+			pl, err := Run(context.Background(), cfg, nil)
+			if err != nil {
+				t.Fatalf("Run err = %v", err)
+			}
+			if len(*got) != 2 {
+				t.Fatalf("discovery ran %d times, want 2 (built-in + extra)", len(*got))
+			}
+			for i, scope := range *got {
+				if !reflect.DeepEqual(scope, tc.want) {
+					t.Errorf("discovery call %d swept %v, want %v", i, scope, tc.want)
+				}
+			}
+			if tc.cidrs == nil {
+				if pl.ScanScope == nil || !reflect.DeepEqual(append([]string{}, pl.ScanScope.AuthorisedScope...), tc.want) {
+					t.Errorf("recorded scope %+v, want authorised %v", pl.ScanScope, tc.want)
+				}
+			}
+		})
 	}
 }
