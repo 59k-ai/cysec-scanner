@@ -21,7 +21,7 @@ func TestDetailedRunEmitsStageProgress(t *testing.T) {
 		// probe runs, so there is no progress to observe (ENG-06 degrade path).
 		t.Skip("no ICMP path available; sweep yields no probes")
 	}
-	events, err := collect(t, context.Background(), Config{CIDRs: []string{"192.0.2.1/32"}, DetailedEvents: true})
+	events, err := collect(t, context.Background(), Config{CIDRs: []string{"192.0.2.1/32"}, AllowPublicScope: true, DetailedEvents: true})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -36,7 +36,7 @@ func TestDetailedRunEmitsStageProgress(t *testing.T) {
 		t.Fatalf("no discovery stage_progress with total 1 in %d events", len(events))
 	}
 
-	legacy, err := collect(t, context.Background(), Config{CIDRs: []string{"192.0.2.1/32"}})
+	legacy, err := collect(t, context.Background(), Config{CIDRs: []string{"192.0.2.1/32"}, AllowPublicScope: true})
 	if err != nil {
 		t.Fatalf("Run (legacy): %v", err)
 	}

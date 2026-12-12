@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/59k-ai/cysec-scanner/internal/capabilities"
 	"github.com/59k-ai/cysec-scanner/internal/discovery"
@@ -62,6 +63,13 @@ type Config struct {
 	// the legacy lifecycle events. Off by default so legacy consumers see a
 	// byte-identical stream; the payload is never affected either way.
 	DetailedEvents bool
+	// AllowPublicScope is an explicit operator override that authorises
+	// non-private address space in CIDRs (or in the auto-detected subnet).
+	// The default false refuses such a scope with ErrScopeNotPrivate (external
+	// review F4). When the override is used, Run records the authorised scope
+	// in one detailed-mode warn log event. This is a scope authorisation flag,
+	// not a credential: Config still carries no auth field (D-05).
+	AllowPublicScope bool
 }
 
 // DefaultStages returns the three non-proprietary built-in stages (discovery,
@@ -113,7 +121,16 @@ type namedStage struct {
 // err first (and exit non-zero) are unaffected while callers that want partial
 // results can keep them. Any other stage error returns the zero payload and the
 // error; a completed run leaves scan_status null. The signature is locked.
+//
+// Scope guard (external review F4): before anything else Run calls CheckScope
+// and returns the zero payload and a *ScopeError (errors.Is ErrScopeNotPrivate)
+// for a non-private scope unless cfg.AllowPublicScope is set; a refused run
+// emits no event and runs no stage.
 func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, error) {
+	decision, err := CheckScope(cfg.CIDRs, cfg.AllowPublicScope)
+	if err != nil {
+		return payload.Payload{}, err
+	}
 	caps := capabilities.Detect()
 	st := scanstate.New(fullPayloadType, collectorVersion)
 	sc := &ScanContext{st: st, Capabilities: caps}
@@ -151,6 +168,10 @@ func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, e
 			names[i] = ns.name
 		}
 		em.scanStart(cfg.CIDRs, names, caps)
+		if decision.OverrideUsed {
+			em.log("warn", fmt.Sprintf("scope override used: authorised scope %s; non-private entries %s",
+				strings.Join(decision.Authorised, ", "), strings.Join(decision.Public, ", ")))
+		}
 		for _, tok := range cfg.CIDRs {
 			if _, ok := netutil.ParseScopeToken(tok); !ok {
 				em.log("warn", fmt.Sprintf("scope entry %q ignored: not an IPv4 network", tok))

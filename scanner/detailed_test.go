@@ -33,7 +33,7 @@ func assertContiguous(t *testing.T, events []progress.Event) {
 // TestRunLegacyModeUnchanged proves legacy mode emits exactly the 5 legacy
 // events, each marshalling to exactly the 8 legacy keys.
 func TestRunLegacyModeUnchanged(t *testing.T) {
-	events, err := collect(t, context.Background(), Config{CIDRs: testScope})
+	events, err := collect(t, context.Background(), Config{CIDRs: testScope, AllowPublicScope: true})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -72,7 +72,7 @@ func TestRunLegacyModeUnchanged(t *testing.T) {
 // TestRunDetailedEventsSequence proves the detailed stream frame: scan_start
 // first, agent_done after each agent_start, scan_end{completed} last.
 func TestRunDetailedEventsSequence(t *testing.T) {
-	events, err := collect(t, context.Background(), Config{CIDRs: testScope, DetailedEvents: true})
+	events, err := collect(t, context.Background(), Config{CIDRs: testScope, AllowPublicScope: true, DetailedEvents: true})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -121,13 +121,16 @@ func TestRunDetailedEventsSequence(t *testing.T) {
 // entry produces exactly one warn log naming the entry.
 func TestRunDetailedLogsDroppedScopeEntries(t *testing.T) {
 	cidrs := []string{"192.0.2.1/32", "10.0.0.0/33", "fe80::/64"}
-	events, err := collect(t, context.Background(), Config{CIDRs: cidrs, DetailedEvents: true})
+	events, err := collect(t, context.Background(), Config{CIDRs: cidrs, AllowPublicScope: true, DetailedEvents: true})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	var warns []string
 	for _, ev := range events {
-		if ev.Kind == progress.Log && ev.Log != nil && ev.Log.Level == "warn" {
+		// The TEST-NET entry needs the scope override, which adds its own warn;
+		// count only the dropped-entry warns.
+		if ev.Kind == progress.Log && ev.Log != nil && ev.Log.Level == "warn" &&
+			strings.Contains(ev.Log.Message, "ignored") {
 			warns = append(warns, ev.Log.Message)
 		}
 	}
@@ -146,7 +149,7 @@ func TestRunDetailedLogsDroppedScopeEntries(t *testing.T) {
 func TestRunDetailedCancelledScanEnd(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	events, err := collect(t, ctx, Config{CIDRs: testScope, DetailedEvents: true})
+	events, err := collect(t, ctx, Config{CIDRs: testScope, AllowPublicScope: true, DetailedEvents: true})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
@@ -161,7 +164,7 @@ func TestRunDetailedCancelledScanEnd(t *testing.T) {
 // scan_end{failed} carrying the error text.
 func TestRunDetailedFailedScanEnd(t *testing.T) {
 	boom := errors.New("boom\x1b[31m")
-	cfg := Config{CIDRs: testScope, DetailedEvents: true, ExtraStages: []Stage{
+	cfg := Config{CIDRs: testScope, AllowPublicScope: true, DetailedEvents: true, ExtraStages: []Stage{
 		func(context.Context, *ScanContext) error { return boom },
 	}}
 	events, err := collect(t, context.Background(), cfg)
