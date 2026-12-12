@@ -88,7 +88,10 @@ void TstRealEngine::stop()
 {
     m_events = 0;
     // TEST-NET-1: nothing answers, so the scan runs long enough to stop.
-    m_session->start({QStringLiteral("192.0.2.0/24")}, QString(), false);
+    // It is public space, so the engine refuses it (Phase 16, F4) unless the
+    // run is authorised: this also proves the ticked GUI path reaches the
+    // real CLI as --allow-public-scope.
+    m_session->start({QStringLiteral("192.0.2.0/24")}, QString(), false, /*authorised=*/true);
     QCOMPARE(m_session->state(), ScanSession::Running);
 
     QTRY_VERIFY_WITH_TIMEOUT(m_events > 0, 15000);

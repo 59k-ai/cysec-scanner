@@ -133,6 +133,8 @@ Item {
             case ScanSession.EngineRejectedInput:
                 return qsTr("The scanner could not use that target: %1. Correct the network and start again.")
                     .arg(root.session.failureDetail)
+            case ScanSession.ScopeRefused:
+                return qsTr("The scanner refused this range because it contains public addresses. Scan only networks you own or have written permission to test. For a range outside your local subnet, tick \"I am authorised to scan this network\" before starting.")
             default:
                 return qsTr("The scan stopped unexpectedly (exit code %1). Hosts found so far are kept; you can export them as partial results. See the log for details.")
                     .arg(root.session.exitCode)
@@ -165,13 +167,15 @@ Item {
         function startScan(request) {
             d.reconcileNote = false
             d.savedPath = ""
-            root.session.start(request.cidrs, request.portSpec, request.probeFragile)
+            root.session.start(request.cidrs, request.portSpec, request.probeFragile,
+                               request.authorised)
         }
 
-        function requestStart(cidrs, portSpec, probeFragile) {
+        function requestStart(cidrs, portSpec, probeFragile, authorised) {
             if (!root.session)
                 return
-            const request = { cidrs: cidrs, portSpec: portSpec, probeFragile: probeFragile }
+            const request = { cidrs: cidrs, portSpec: portSpec, probeFragile: probeFragile,
+                              authorised: !!authorised }
             if (root.session.hasUnexportedResults) {
                 d.pendingStart = request
                 discardDialog.open()
@@ -287,8 +291,8 @@ Item {
             engineInfo: root.engineInfo
             running: d.active
             stopping: d.state === ScanSession.Stopping
-            onStartRequested: (cidrs, portSpec, probeFragile) =>
-                d.requestStart(cidrs, portSpec, probeFragile)
+            onStartRequested: (cidrs, portSpec, probeFragile, authorised) =>
+                d.requestStart(cidrs, portSpec, probeFragile, authorised)
             onStopRequested: if (root.session) root.session.stop()
         }
 

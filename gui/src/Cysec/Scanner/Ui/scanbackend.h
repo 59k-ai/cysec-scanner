@@ -17,6 +17,10 @@ struct ScanRequest
     QStringList cidrs;
     QString portSpec;
     bool probeFragile = false;
+    // Phase 16 (F4): pass --allow-public-scope. ScanSession sets it only
+    // when the user ticked the authorisation box AND the scope contains
+    // non-private space, so a private target never carries the override.
+    bool allowPublicScope = false;
 };
 
 // ScanBackend is the abstract transport seam between the session and the

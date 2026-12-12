@@ -132,6 +132,8 @@ QStringList ProcessScanBackend::buildArguments(const ScanRequest &r, const QStri
         args << QStringLiteral("--ports") << r.portSpec;
     if (r.probeFragile)
         args << QStringLiteral("--probe-fragile");
+    if (r.allowPublicScope)
+        args << QStringLiteral("--allow-public-scope");
     return args;
 }
 

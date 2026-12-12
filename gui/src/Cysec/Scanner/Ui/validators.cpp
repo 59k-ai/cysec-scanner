@@ -96,6 +96,19 @@ bool parsePort(QStringView token, int *out)
     return true;
 }
 
+// Private address space as the engine's internal/scope defines it, IPv4
+// part only (the GUI never passes IPv6, and the engine judges IPv4-mapped
+// addresses by their IPv4 form): RFC 1918, RFC 6598, link-local, loopback.
+// Keep in lockstep with internal/scope/scope.go.
+constexpr struct { quint32 addr; int prefixLen; } kPrivateRanges[] = {
+    {0x0A000000u, 8},  // 10.0.0.0/8
+    {0xAC100000u, 12}, // 172.16.0.0/12
+    {0xC0A80000u, 16}, // 192.168.0.0/16
+    {0x64400000u, 10}, // 100.64.0.0/10
+    {0xA9FE0000u, 16}, // 169.254.0.0/16
+    {0x7F000000u, 8},  // 127.0.0.0/8
+};
+
 QStringList splitEntries(const QString &text)
 {
     static const QRegularExpression sep(QStringLiteral("[,\\s]+"));
@@ -190,6 +203,29 @@ bool Validators::contains(const Ipv4Prefix &outer, const Ipv4Prefix &inner)
         return false;
     const quint32 mask = maskFor(outer.prefixLen);
     return (inner.addr & mask) == (outer.addr & mask);
+}
+
+bool Validators::hasNonPrivateScope(const QStringList &cidrs)
+{
+    for (const QString &c : cidrs) {
+        const auto p = parseScopeEntry(QStringView(c).trimmed());
+        // The engine skips what it cannot parse, so such an entry never
+        // needs the override.
+        if (!p)
+            continue;
+        const bool isPrivate = std::any_of(
+            std::cbegin(kPrivateRanges), std::cend(kPrivateRanges), [&](const auto &r) {
+                return contains(Ipv4Prefix{r.addr, r.prefixLen}, *p);
+            });
+        if (!isPrivate)
+            return true;
+    }
+    return false;
+}
+
+bool Validators::containsNonPrivate(const QStringList &cidrs) const
+{
+    return hasNonPrivateScope(cidrs);
 }
 
 QVariantMap Validators::validateTargets(const QString &text) const

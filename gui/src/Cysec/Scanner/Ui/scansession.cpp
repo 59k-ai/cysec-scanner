@@ -3,12 +3,16 @@
 
 #include "scansession.h"
 
+#include "validators.h"
+
 #include <QDateTime>
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QTimer>
+
+#include <algorithm>
 
 // The session only ever talks to the abstract ScanBackend seam (D-18). It
 // turns typed events into progress, host and log state and maps the
@@ -206,7 +210,8 @@ QStringList ScanSession::scope() const
     return m_scope;
 }
 
-void ScanSession::start(const QStringList &cidrs, const QString &portSpec, bool probeFragile)
+void ScanSession::start(const QStringList &cidrs, const QString &portSpec, bool probeFragile,
+                        bool authorised)
 {
     // D-13: one scan at a time (T-13-58).
     if (isActive())
@@ -229,6 +234,9 @@ void ScanSession::start(const QStringList &cidrs, const QString &portSpec, bool 
     request.cidrs = cidrs;
     request.portSpec = portSpec.trimmed();
     request.probeFragile = probeFragile;
+    // The override is derived here, not taken from QML, so a private
+    // target (a VPN 10.x range outside the local subnet) never carries it.
+    request.allowPublicScope = authorised && Validators::hasNonPrivateScope(cidrs);
 
     m_elapsed.start();
     m_tick->start();
@@ -365,8 +373,11 @@ void ScanSession::onFinished(ScanBackend::EndStatus status, int exitCode,
         break;
     case ScanBackend::Failed:
         next = Failed;
-        setFailure(exitCode == kExitRejectedInput ? EngineRejectedInput : EngineExitedNonZero,
-                   exitCode, lastDiagnostic());
+        if (exitCode == kExitRejectedInput && scopeRefused())
+            setFailure(ScopeRefused, exitCode, lastDiagnostic());
+        else
+            setFailure(exitCode == kExitRejectedInput ? EngineRejectedInput : EngineExitedNonZero,
+                       exitCode, lastDiagnostic());
         break;
     }
 
@@ -562,6 +573,17 @@ void ScanSession::resetResults()
 bool ScanSession::isActive() const
 {
     return m_state == Running || m_state == Stopping;
+}
+
+bool ScanSession::scopeRefused() const
+{
+    // The CLI logs a structured "scope refused" record before exit 2.
+    if (!m_backend)
+        return false;
+    const QStringList tail = m_backend->diagnosticsTail();
+    return std::any_of(tail.cbegin(), tail.cend(), [](const QString &line) {
+        return line.contains(QLatin1StringView("scope refused"));
+    });
 }
 
 QString ScanSession::lastDiagnostic() const
