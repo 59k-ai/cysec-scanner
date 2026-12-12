@@ -222,6 +222,22 @@ TestCase {
         compare(spy.signalArguments[0][0][0], "192.0.2.0/24")
         compare(spy.signalArguments[0][1], "")
         compare(spy.signalArguments[0][2], false)
+        // Inside the local network: no tick, so no authorisation is claimed.
+        compare(spy.signalArguments[0][3], false)
+    }
+
+    // Phase 16 follow-up: the D-11 tick travels with the start request so
+    // the session can pass --allow-public-scope for a ticked public target.
+    function test_startCarriesAuthorisationTick() {
+        const bar = makeBar()
+        const spy = createTemporaryObject(spyComponent, testCase,
+                                          { target: bar, signalName: "startRequested" })
+        setTarget(bar, "203.0.113.0/24")
+        mouseClick(child(bar, "authCheck"))
+        mouseClick(child(bar, "startButton"))
+        compare(spy.count, 1)
+        compare(spy.signalArguments[0][0][0], "203.0.113.0/24")
+        compare(spy.signalArguments[0][3], true)
     }
 
     function test_startCustomPortsAndProbe() {

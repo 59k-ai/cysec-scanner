@@ -214,6 +214,9 @@ private slots:
     void initialState();
     void startBuildsRequestAndClears();
     void startWhileRunningIgnored();
+    void authorisedPublicScopeSetsOverride();
+    void privateScopeNeverCarriesOverride();
+    void failedExitTwoScopeRefused();
     void capabilitiesFromScanStart();
     void arpCacheFromScanStart();
     void stageProgressFromEvents();
@@ -551,6 +554,47 @@ void TstSession::failedExitTwoRejectedInput()
     QCOMPARE(s.failure(), ScanSession::EngineRejectedInput);
     QCOMPARE(s.exitCode(), 2);
     QVERIFY(s.failureDetail().isEmpty());
+}
+
+void TstSession::authorisedPublicScopeSetsOverride()
+{
+    FakeBackend b;
+    ScanSession s;
+    s.setBackend(&b);
+    // Not ticked: the override is never set, even for public space.
+    s.start({QStringLiteral("203.0.113.0/24")}, QString(), false);
+    QVERIFY(!b.lastRequest.allowPublicScope);
+    b.emitFinished(ScanBackend::Completed, 0, QString());
+
+    s.start({QStringLiteral("10.0.0.0/24"), QStringLiteral("203.0.113.0/24")}, QString(), false,
+            true);
+    QVERIFY(b.lastRequest.allowPublicScope);
+}
+
+void TstSession::privateScopeNeverCarriesOverride()
+{
+    FakeBackend b;
+    ScanSession s;
+    s.setBackend(&b);
+    // A ticked private target outside the local subnet (a VPN 10.x range).
+    s.start({QStringLiteral("10.8.0.0/16"), QStringLiteral("192.168.50.0/24")}, QString(),
+            false, true);
+    QCOMPARE(b.startCalls, 1);
+    QVERIFY(!b.lastRequest.allowPublicScope);
+}
+
+void TstSession::failedExitTwoScopeRefused()
+{
+    FakeBackend b;
+    ScanSession s;
+    s.setBackend(&b);
+    s.start({QStringLiteral("203.0.113.0/24")}, QString(), false);
+    b.tail = {QStringLiteral("time=2026-12-12T10:00:00Z level=ERROR msg=\"scope refused\" "
+                             "refused=[203.0.113.0/24]")};
+    b.emitFinished(ScanBackend::Failed, 2, QString());
+    QCOMPARE(s.state(), ScanSession::Failed);
+    QCOMPARE(s.failure(), ScanSession::ScopeRefused);
+    QCOMPARE(s.exitCode(), 2);
 }
 
 void TstSession::failureDetailCapped()

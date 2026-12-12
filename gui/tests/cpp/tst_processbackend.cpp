@@ -119,6 +119,7 @@ private slots:
     void resolveNeverPathOrCwd();
     void buildArguments();
     void buildArgumentsMinimal();
+    void buildArgumentsAllowPublicScope();
     void spawnedArgv();
     void happyPath();
     void cooperativeStop();
@@ -224,8 +225,20 @@ void TstProcessBackend::buildArgumentsMinimal()
                                 "--cancel-on-stdin-eof", "--cidr", "192.0.2.0/24"}));
     QVERIFY(!args.contains(QStringLiteral("--ports")));
     QVERIFY(!args.contains(QStringLiteral("--probe-fragile")));
+    QVERIFY(!args.contains(QStringLiteral("--allow-public-scope"))); // Phase 16 F4
     for (const QString &a : args)
         QVERIFY(!a.startsWith(QStringLiteral("--timing"))); // D-12
+}
+
+void TstProcessBackend::buildArgumentsAllowPublicScope()
+{
+    ScanRequest r;
+    r.cidrs = {QStringLiteral("203.0.113.0/24")};
+    r.allowPublicScope = true;
+    const QStringList args = ProcessScanBackend::buildArguments(r, QStringLiteral("/tmp/p.json"));
+    QCOMPARE(args.count(QStringLiteral("--allow-public-scope")), 1);
+    // A bare boolean flag: the next element is never consumed as its value.
+    QCOMPARE(args.last(), QStringLiteral("--allow-public-scope"));
 }
 
 void TstProcessBackend::spawnedArgv()
