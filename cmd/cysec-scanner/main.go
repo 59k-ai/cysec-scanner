@@ -27,6 +27,11 @@
 //     capabilities, local LAN networks with interface names, default ports,
 //     timing tiers, event modes) and exits 0; --payload-out is not needed.
 //   - --version prints the build version and exits 0.
+//   - --allow-public-scope authorises non-private address space (external
+//     review F4). Without it a --cidr (or auto-detected subnet) outside
+//     private ranges is refused with exit 2 and no payload. Using the override
+//     is logged to stderr with the authorised scope; the payload does not
+//     carry the scope record yet.
 //
 // stdout therefore carries NDJSON only in scan mode and exactly one JSON
 // document in --describe mode.
@@ -153,6 +158,23 @@ func writePayload(path string, pl payload.Payload) error {
 	return f.Close()
 }
 
+// runScan is the engine entry point; a package var so CLI tests can prove
+// the scope guard refuses before the engine is reached, without sending probes.
+var runScan = scanner.Run
+
+// logScopeRefused writes the structured refusal record for a scope error.
+func logScopeRefused(logger *slog.Logger, err error, autoDetected bool) {
+	var refused []string
+	var se *scanner.ScopeError
+	if errors.As(err, &se) {
+		refused = se.Refused
+	}
+	logger.Error("scope refused",
+		"refused", refused,
+		"auto_detected", autoDetected,
+		"hint", "scope must be private (RFC 1918, RFC 6598, link-local, loopback, IPv6 ULA); pass --allow-public-scope only for address space you are authorised to scan")
+}
+
 // cidrList is a repeatable --cidr flag accumulator.
 type cidrList []string
 
@@ -180,6 +202,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	cancelOnStdinEOF := fs.Bool("cancel-on-stdin-eof", false, "cancel the scan cooperatively when stdin reaches EOF (portable cancel channel)")
 	describe := fs.Bool("describe", false, "print one JSON document describing the engine and exit")
 	showVersion := fs.Bool("version", false, "print the engine version and exit")
+	allowPublicScope := fs.Bool("allow-public-scope", false, "authorise scanning non-private address space (anything outside RFC 1918, 100.64/10, link-local, loopback, IPv6 ULA); refused by default, and use is logged with the authorised scope")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -221,6 +244,27 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if *payloadOut == "" {
 		logger.Error("missing required flag", "flag", "--payload-out")
 		return 2
+	}
+
+	// Scan scope guard (external review F4): refuse non-private scope before
+	// any context, signal handler or probe exists. scanner.Run re-checks.
+	decision, err := scanner.CheckScope([]string(cidrs), *allowPublicScope)
+	if err != nil {
+		if errors.Is(err, scanner.ErrScopeNotPrivate) {
+			logScopeRefused(logger, err, len(cidrs) == 0)
+			return 2
+		}
+		logger.Error("scope check failed", "err", err)
+		return 1
+	}
+	if decision.OverrideUsed {
+		logger.Warn("scope override used",
+			"authorised_scope", decision.Authorised,
+			"public_entries", decision.Public,
+			"override_flag", "--allow-public-scope",
+			"auto_detected", decision.AutoDetected)
+	} else if *allowPublicScope {
+		logger.Info("scope override flag set but not needed", "authorised_scope", decision.Authorised)
 	}
 
 	// One cancelable context threaded through Run (ENG-01). SIGINT/SIGTERM cancel
@@ -265,10 +309,17 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		Ports:          resolvedPorts,
 		ProbeFragile:   *probeFragile,
 		DetailedEvents: *events == "detailed",
+		// The library re-checks the scope inside Run (defence in depth).
+		AllowPublicScope: *allowPublicScope,
 	}
 
-	pl, runErr := scanner.Run(ctx, cfg, sink)
+	pl, runErr := runScan(ctx, cfg, sink)
 	if runErr != nil {
+		if errors.Is(runErr, scanner.ErrScopeNotPrivate) {
+			// Auto-detect changed between the pre-check and Run.
+			logScopeRefused(logger, runErr, len(cidrs) == 0)
+			return 2
+		}
 		if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
 			logger.Error("pipeline cancelled", "err", runErr)
 			// Write the partial payload marked "cancelled" (D-25) when Run
@@ -291,6 +342,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		logger.Error("payload write failed", "path", *payloadOut, "err", err)
 		return 1
 	}
-	logger.Info("payload written", "path", *payloadOut, "schema_version", payload.SchemaVersion, "cidrs", len(cidrs))
+	logger.Info("payload written", "path", *payloadOut, "schema_version", payload.SchemaVersion, "cidrs", len(cidrs),
+		"authorised_scope", decision.Authorised, "scope_override_used", decision.OverrideUsed)
 	return 0
 }
