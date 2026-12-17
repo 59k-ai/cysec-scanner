@@ -16,7 +16,7 @@
 #
 # Build it on Debian 12 (release.yml runs it in debian:12, pinned by digest):
 # the GUI links the build host's glibc, and GLIBC_2.36 (Debian 12, Ubuntu
-# 22.04 and later have it) is the floor this AppImage promises. A gate below
+# 24.04, Fedora 37 and later have it) is the floor this AppImage promises. A gate below
 # fails the build if any ELF in the AppDir needs a newer glibc symbol.
 #
 # Steps:

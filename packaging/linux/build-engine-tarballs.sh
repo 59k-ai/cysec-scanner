@@ -60,8 +60,10 @@ if [ "$dry_run" = 1 ]; then
     exit 0
 fi
 
-tar --version 2>/dev/null | head -n 1 | grep -q 'GNU tar' ||
-    { echo "GNU tar is required (--sort=name); run on Linux or in golang:1.27-bookworm" >&2; exit 1; }
+case "$(tar --version 2>/dev/null || true)" in
+    *"GNU tar"*) ;;
+    *) echo "GNU tar is required (--sort=name); run on Linux or in golang:1.27-bookworm" >&2; exit 1 ;;
+esac
 
 mkdir -p "${args[1]}"
 outdir="$(cd "${args[1]}" && pwd)"
