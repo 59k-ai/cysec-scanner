@@ -490,3 +490,55 @@ jobs:
           bash tests/ci/check_test_log.sh ipc-root-test.log
           TestPeerNonAdmin TestLinuxPeerGroups
           TestUnixPathPolicy/existingRootRoot0750
+
+  # Gate 13 — Alpine/musl run leg (PKG-07).
+  # The engine ships as a CGO-free static binary, so it links no libc; what
+  # changes on a musl distribution is the userland it calls and reads:
+  # busybox's ping (the engine's system-ping fallback argv
+  # `ping -c 1 -W 1 -n -q`), busybox's other tools, Alpine's /etc/os-release
+  # and the absence of glibc-only paths. The test suite runs under
+  # CGO_ENABLED=0 (no -race: the race detector needs cgo) inside
+  # golang:1.27.5-alpine pinned by its multi-arch index digest (approved pin
+  # image-golang-alpine), then the built engine must print its version, the
+  # busybox ping must accept the engine's argv, and the binary must carry no
+  # ELF INTERP header (no dynamic loader, so it runs on any Linux userland).
+  # arm64 executes natively on GitHub's free ubuntu-24.04-arm runner for public
+  # repositories. The image runs through `docker run` on the host rather than
+  # as a job container because the runner cannot execute JavaScript actions
+  # (actions/checkout) inside an Alpine container on arm64. Tests that need
+  # privileges or tools absent on Alpine skip only through their own guards.
+  # fail-fast is off so each architecture reports independently. No
+  # failure-suppression.
+  alpine:
+    name: "Alpine/musl (${{ matrix.runner }})"
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    env:
+      ALPINE_GO_IMAGE: golang:1.27.5-alpine@sha256:5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Pull the pinned Alpine Go image (multi-arch digest)
+        run: docker pull "$ALPINE_GO_IMAGE"
+
+      - name: Test, build and run the engine on musl
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src "$ALPINE_GO_IMAGE" sh -euxc '
+            apk add --no-cache git binutils
+            git config --global --add safe.directory /src
+            cat /etc/os-release
+            go version
+            CGO_ENABLED=0 go test -count=1 ./...
+            CGO_ENABLED=0 go build -trimpath -o /tmp/cysec-scanner ./cmd/cysec-scanner
+            /tmp/cysec-scanner --version
+            ping -c 1 -W 1 -n -q 127.0.0.1
+            if readelf -l /tmp/cysec-scanner | grep -q INTERP; then
+              echo "engine binary has an ELF INTERP header (dynamically linked)"
+              exit 1
+            fi
+            echo "ALPINE_MUSL_OK"
+          '
