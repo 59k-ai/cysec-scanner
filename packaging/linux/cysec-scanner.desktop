@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Cysec Scanner
+GenericName=Network Scanner
+Comment=Scan the local network and list the devices on it
+Comment[de]=Das lokale Netzwerk scannen und die Geräte darin auflisten
+Comment[ro]=Scanează rețeaua locală și listează dispozitivele din ea
+Exec=cysec-scanner-gui
+Icon=cysec-scanner
+Terminal=false
+Categories=Network;Security;
