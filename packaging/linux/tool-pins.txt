@@ -1,0 +1,20 @@
+# Third-party tools the Linux AppImage build downloads (packaging/linux/build-appimage.sh).
+# The owner approved every pin before first use (15-01); the four AppImage tool digests are the
+# ones already approved for our other Qt AppImage, copied verbatim.
+#
+# Columns: name  kind  pin  source
+#   kind sha256   the file at source is checked with `sha256sum -c` before it runs
+#   kind commit   a git repository used at exactly this commit
+#
+# linuxdeploy and appimagetool carry the SHA-256 their GitHub release publishes.
+# linuxdeploy-plugin-qt's release (uploaded before GitHub published digests) carries none, so
+# its digest was computed from one download of that asset. appimagetool would otherwise embed
+# the runtime from type2-runtime's moving "continuous" release; type2-runtime pins a fixed
+# release, handed to appimagetool with --runtime-file.
+# aqtinstall installs Qt in .github/workflows/release.yml (install-qt-action `aqtsource`), at
+# this commit; the build-linux job fails if the two disagree.
+linuxdeploy            sha256   c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d  https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage
+linuxdeploy-plugin-qt  sha256   15106be885c1c48a021198e7e1e9a48ce9d02a86dd0a1848f00bdbf3c1c92724  https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/1-alpha-20250213-1/linuxdeploy-plugin-qt-x86_64.AppImage
+appimagetool           sha256   ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+type2-runtime          sha256   2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+aqtinstall             commit   076e1659807d0b362a3ed684d54c2e9c775eb9c7                          https://github.com/miurahr/aqtinstall.git
