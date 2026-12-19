@@ -336,7 +336,8 @@ jobs:
   # not show them. Default source mode: exit 3 on any vulnerability reachable
   # from the code reddens the job. GOOS is a matrix because x/sys and stdlib
   # vulnerabilities can be OS-specific. govulncheck is pinned by version
-  # (v1.9.0), never @latest. No failure-suppression.
+  # (v1.11.0, owner-approved release pin), never @latest. No
+  # failure-suppression.
   govulncheck:
     name: govulncheck (reachable vulns, CI Go)
     runs-on: ubuntu-latest
@@ -354,8 +355,8 @@ jobs:
           go-version: "1.27.x"
           check-latest: true
 
-      - name: Install govulncheck (pinned v1.9.0)
-        run: go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
+      - name: Install govulncheck (pinned v1.11.0)
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
 
       - name: Show toolchain
         run: go version
@@ -490,3 +491,133 @@ jobs:
           bash tests/ci/check_test_log.sh ipc-root-test.log
           TestPeerNonAdmin TestLinuxPeerGroups
           TestUnixPathPolicy/existingRootRoot0750
+
+  # Gate 13 — Alpine/musl run leg (PKG-07).
+  # The engine ships as a CGO-free static binary, so it links no libc; what
+  # changes on a musl distribution is the userland it calls and reads:
+  # busybox's ping (the engine's system-ping fallback argv
+  # `ping -c 1 -W 1 -n -q`), busybox's other tools, Alpine's /etc/os-release
+  # and the absence of glibc-only paths. The test suite runs under
+  # CGO_ENABLED=0 (no -race: the race detector needs cgo) inside
+  # golang:1.27.5-alpine pinned by its multi-arch index digest (approved pin
+  # image-golang-alpine), then the built engine must print its version, the
+  # busybox ping must accept the engine's argv, and the binary must carry no
+  # ELF INTERP header (no dynamic loader, so it runs on any Linux userland).
+  # arm64 executes natively on GitHub's free ubuntu-24.04-arm runner for public
+  # repositories. The image runs through `docker run` on the host rather than
+  # as a job container because the runner cannot execute JavaScript actions
+  # (actions/checkout) inside an Alpine container on arm64. Tests that need
+  # privileges or tools absent on Alpine skip only through their own guards.
+  # fail-fast is off so each architecture reports independently. No
+  # failure-suppression.
+  alpine:
+    name: "Alpine/musl (${{ matrix.runner }})"
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    env:
+      ALPINE_GO_IMAGE: golang:1.27.5-alpine@sha256:5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Pull the pinned Alpine Go image (multi-arch digest)
+        run: docker pull "$ALPINE_GO_IMAGE"
+
+      - name: Test, build and run the engine on musl
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src "$ALPINE_GO_IMAGE" sh -euxc '
+            apk add --no-cache git binutils
+            git config --global --add safe.directory /src
+            cat /etc/os-release
+            go version
+            CGO_ENABLED=0 go test -count=1 ./...
+            CGO_ENABLED=0 go build -trimpath -o /tmp/cysec-scanner ./cmd/cysec-scanner
+            /tmp/cysec-scanner --version
+            ping -c 1 -W 1 -n -q 127.0.0.1
+            if readelf -l /tmp/cysec-scanner | grep -q INTERP; then
+              echo "engine binary has an ELF INTERP header (dynamically linked)"
+              exit 1
+            fi
+            echo "ALPINE_MUSL_OK"
+          '
+
+  # Gate 14 — SBOM with licence evidence (PKG-12, threat T-15-13-03).
+  # Emits one CycloneDX JSON SBOM per representative target (linux/amd64,
+  # windows/amd64, darwin/arm64; module selection follows GOOS/GOARCH) for the
+  # engine main package, with the Go standard library as a component and every
+  # detected licence asserted. cyclonedx-gomod is pinned by version (v1.12.0,
+  # owner-approved release pin, verified through sum.golang.org by go install),
+  # never @latest. Every component except the main module (metadata.component)
+  # must carry a non-empty `licenses` array; offenders are printed by
+  # name@version before the job reddens. The standard library is scanned from
+  # $GOROOT/src while Go keeps its LICENSE at $GOROOT, so the toolchain's own
+  # LICENSE is copied into $GOROOT/src first: the std licence is then detected
+  # from the real file instead of being exempted. go-licenses (Gate 3) stays
+  # the licence policy gate; this gate proves licence evidence exists. The
+  # SBOMs are uploaded as the `sbom` artifact; Phase 17 adopts the same tool
+  # and flags (`cyclonedx-gomod app -licenses -json`) for release assets. No
+  # failure-suppression.
+  sbom:
+    name: CycloneDX SBOM with licence evidence
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: "1.27.x"
+          check-latest: true
+
+      - name: Install cyclonedx-gomod (pinned v1.12.0)
+        run: go install github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.12.0
+
+      - name: Expose the Go licence to std licence detection
+        run: |
+          GOROOT=$(go env GOROOT)
+          test -s "$GOROOT/LICENSE" || { echo "no LICENSE at $GOROOT"; exit 1; }
+          cp "$GOROOT/LICENSE" "$GOROOT/src/LICENSE"
+
+      - name: Generate SBOMs (linux/amd64, windows/amd64, darwin/arm64)
+        run: |
+          mkdir -p sbom
+          for target in linux/amd64 windows/amd64 darwin/arm64; do
+            os=${target%/*}
+            arch=${target#*/}
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch cyclonedx-gomod app -licenses -assert-licenses -std -json \
+              -output "sbom/cysec-scanner-$os-$arch.cdx.json" -main cmd/cysec-scanner .
+          done
+          ls -l sbom
+
+      - name: Assert every non-main component carries a licence
+        run: |
+          fail=0
+          for f in sbom/*.cdx.json; do
+            jq -e '.metadata.component.name and (.components | length > 0)' "$f" >/dev/null \
+              || { echo "$f: missing main component or components list"; fail=1; continue; }
+            missing=$(jq -r '.metadata.component["bom-ref"] as $main
+              | [.components[] | recurse(.components[]?) | select(.["bom-ref"] != $main)]
+              | map(select((.licenses // []) | length == 0))
+              | .[] | "\(.name)@\(.version // "?")"' "$f")
+            if [ -n "$missing" ]; then
+              echo "$f: components without a licence:"
+              printf '%s\n' "$missing" | sed 's/^/  /'
+              fail=1
+            fi
+          done
+          if [ "$fail" -ne 0 ]; then
+            exit 1
+          fi
+          echo "SBOM_LICENCES_OK"
+
+      - name: Upload SBOMs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: sbom/*.cdx.json
+          retention-days: 30
+          if-no-files-found: error
