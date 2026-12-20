@@ -25,6 +25,8 @@ private slots:
     void requiresAuthorisation_data();
     void requiresAuthorisation();
     void containsEdgeCases();
+    void nonPrivateScope_data();
+    void nonPrivateScope();
 };
 
 void TestValidators::scopeEntry_data()
@@ -169,6 +171,43 @@ void TestValidators::validatePorts()
     QCOMPARE(r.value("error").toInt(), error);
     if (ok)
         QCOMPARE(r.value("ports").toString(), input.trimmed());
+}
+
+void TestValidators::nonPrivateScope_data()
+{
+    // Mirrors internal/scope (Go): an entry is private only when it lies
+    // wholly inside one private range. The GUI accepts IPv4 only.
+    QTest::addColumn<QStringList>("cidrs");
+    QTest::addColumn<bool>("nonPrivate");
+
+    QTest::newRow("rfc1918 10") << QStringList{"10.1.2.0/24"} << false;
+    QTest::newRow("rfc1918 172.16/12 edge") << QStringList{"172.31.255.255/32"} << false;
+    QTest::newRow("172.32 is public") << QStringList{"172.32.0.0/24"} << true;
+    QTest::newRow("rfc1918 192.168") << QStringList{"192.168.1.0/24"} << false;
+    QTest::newRow("cgnat 100.64/10") << QStringList{"100.127.0.0/16"} << false;
+    QTest::newRow("100.128 is public") << QStringList{"100.128.0.0/24"} << true;
+    QTest::newRow("link-local") << QStringList{"169.254.1.0/24"} << false;
+    QTest::newRow("loopback") << QStringList{"127.0.0.1/32"} << false;
+    QTest::newRow("whole private range") << QStringList{"10.0.0.0/8"} << false;
+    QTest::newRow("wider than a private range") << QStringList{"10.0.0.0/7"} << true;
+    QTest::newRow("everything") << QStringList{"0.0.0.0/0"} << true;
+    QTest::newRow("test-net public") << QStringList{"192.0.2.0/24"} << true;
+    QTest::newRow("one public in a private list")
+        << QStringList{"10.0.0.0/24", "203.0.113.5/32"} << true;
+    QTest::newRow("all private") << QStringList{"10.0.0.0/24", "192.168.0.0/16"} << false;
+    QTest::newRow("empty") << QStringList{} << false;
+    // Unparsable entries scan nothing in the engine, so they never need
+    // the override; Validators rejects them before a start anyway.
+    QTest::newRow("unparsable") << QStringList{"fe80::/64"} << false;
+}
+
+void TestValidators::nonPrivateScope()
+{
+    QFETCH(QStringList, cidrs);
+    QFETCH(bool, nonPrivate);
+    QCOMPARE(Validators::hasNonPrivateScope(cidrs), nonPrivate);
+    Validators v;
+    QCOMPARE(v.containsNonPrivate(cidrs), nonPrivate);
 }
 
 void TestValidators::requiresAuthorisation_data()

@@ -18,9 +18,9 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/59k-ai/cysec-scanner/internal/capabilities"
-	"github.com/59k-ai/cysec-scanner/internal/discovery"
 	"github.com/59k-ai/cysec-scanner/internal/fingerprint"
 	"github.com/59k-ai/cysec-scanner/internal/netutil"
 	"github.com/59k-ai/cysec-scanner/internal/portscan"
@@ -62,6 +62,13 @@ type Config struct {
 	// the legacy lifecycle events. Off by default so legacy consumers see a
 	// byte-identical stream; the payload is never affected either way.
 	DetailedEvents bool
+	// AllowPublicScope is an explicit operator override that authorises
+	// non-private address space in CIDRs (or in the auto-detected subnet).
+	// The default false refuses such a scope with ErrScopeNotPrivate (external
+	// review F4). When the override is used, Run records the authorised scope
+	// in one detailed-mode warn log event. This is a scope authorisation flag,
+	// not a credential: Config still carries no auth field (D-05).
+	AllowPublicScope bool
 }
 
 // DefaultStages returns the three non-proprietary built-in stages (discovery,
@@ -70,10 +77,12 @@ type Config struct {
 // appends it via Config.ExtraStages. The returned stages carry curated default
 // options; Run builds its own default closures from Config and does not call
 // this — DefaultStages is the public, inspectable statement of the default order.
+// Its discovery stage sweeps the scope the run's guard approved, never a fresh
+// auto-detect.
 func DefaultStages() []Stage {
 	return []Stage{
 		func(ctx context.Context, sc *ScanContext) error {
-			return discovery.Run(ctx, sc.st, sc.Capabilities, nil)
+			return discoveryRun(ctx, sc.st, sc.Capabilities, sc.scope)
 		},
 		func(ctx context.Context, sc *ScanContext) error {
 			return portscan.Run(ctx, sc.st, sc.Capabilities, portscan.Options{
@@ -113,10 +122,30 @@ type namedStage struct {
 // err first (and exit non-zero) are unaffected while callers that want partial
 // results can keep them. Any other stage error returns the zero payload and the
 // error; a completed run leaves scan_status null. The signature is locked.
+//
+// Scope guard (external review F4): before anything else Run calls CheckScope
+// and returns the zero payload and a *ScopeError (errors.Is ErrScopeNotPrivate)
+// for a non-private scope unless cfg.AllowPublicScope is set; a refused run
+// emits no event and runs no stage. The scope is resolved once: an
+// auto-detected scope is swept as the decision's resolved prefixes, never
+// re-enumerated after the check. A completed or cancelled run carries the
+// accepted decision in payload.ScanScope, which v8 output never contains.
 func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, error) {
+	decision, err := CheckScope(cfg.CIDRs, cfg.AllowPublicScope)
+	if err != nil {
+		return payload.Payload{}, err
+	}
+	// Discovery sweeps exactly what the guard approved. An explicit scope is
+	// passed through as given (the guard checked those very tokens); an
+	// auto-detected scope is the decision's resolved prefixes, so discovery
+	// never re-enumerates interfaces after the check (F4 TOCTOU).
+	scope := cfg.CIDRs
+	if decision.AutoDetected {
+		scope = append([]string{}, decision.Authorised...)
+	}
 	caps := capabilities.Detect()
 	st := scanstate.New(fullPayloadType, collectorVersion)
-	sc := &ScanContext{st: st, Capabilities: caps}
+	sc := &ScanContext{st: st, Capabilities: caps, scope: scope}
 
 	ports := cfg.Ports
 	if len(ports) == 0 {
@@ -125,7 +154,7 @@ func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, e
 
 	stages := []namedStage{
 		{"discovery", func(ctx context.Context) error {
-			return discovery.Run(ctx, st, caps, cfg.CIDRs)
+			return discoveryRun(ctx, st, caps, scope)
 		}},
 		{"port", func(ctx context.Context) error {
 			return portscan.Run(ctx, st, caps, portscan.Options{Tier: portscan.ResolveTier(cfg.Timing), Ports: ports})
@@ -151,6 +180,10 @@ func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, e
 			names[i] = ns.name
 		}
 		em.scanStart(cfg.CIDRs, names, caps)
+		if decision.OverrideUsed {
+			em.log("warn", fmt.Sprintf("scope override used: authorised scope %s; non-private entries %s",
+				strings.Join(decision.Authorised, ", "), strings.Join(decision.Public, ", ")))
+		}
 		for _, tok := range cfg.CIDRs {
 			if _, ok := netutil.ParseScopeToken(tok); !ok {
 				em.log("warn", fmt.Sprintf("scope entry %q ignored: not an IPv4 network", tok))
@@ -199,6 +232,7 @@ func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, e
 			st.SetScanStatus(payload.ScanStatusCancelled)
 			pl := st.Payload()
 			pl.Normalize()
+			pl.ScanScope = scanScopeOf(decision)
 			return pl, runErr
 		}
 		return payload.Payload{}, runErr
@@ -206,7 +240,17 @@ func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, e
 
 	pl := st.Payload()
 	pl.Normalize()
+	pl.ScanScope = scanScopeOf(decision)
 	return pl, nil
+}
+
+// scanScopeOf copies the accepted scope decision onto the payload's in-process
+// record (never marshalled into v8 output).
+func scanScopeOf(d ScopeDecision) *payload.ScanScope {
+	return &payload.ScanScope{
+		AuthorisedScope:   append([]string{}, d.Authorised...),
+		ScopeOverrideUsed: d.OverrideUsed,
+	}
 }
 
 // isCancel reports whether err is a context cancellation or deadline.

@@ -70,6 +70,35 @@ type Payload struct {
 	// (reference schema: optional, default-null) = complete scan; the scanner
 	// sets "cancelled" (ScanStatusCancelled) on cooperative cancel.
 	ScanStatus *string `json:"scan_status"`
+	// ScanScope is the scan scope guard decision of the run. It is NOT part of
+	// the v8 wire mirror: the json:"-" tag keeps it out of every marshalled
+	// payload, so v8 output is byte-identical with or without it, and a decoded
+	// document never sets it. It records what the guard authorised, not what
+	// discovery swept (IPv6 entries are authorised but never probed). See
+	// ScanScope.
+	ScanScope *ScanScope `json:"-"`
+}
+
+// ScanScope is the scope guard decision of an accepted run (external review
+// F4), handed to the caller in-process. A consumer that emits payload schema v9
+// writes it as scan_metadata.authorised_scope and scan_metadata.
+// scope_override_used; v8 has no such keys, so this mirror never marshals it.
+// It sits on Payload rather than on ScanMetadata because ScanMetadata stays nil
+// (JSON null) until the fingerprint stage runs, and a run cancelled before that
+// stage still has a scope decision to report. nil means no decision was taken
+// (the zero payload of a refused or failed run, or a hand-built payload).
+//
+// The record means "authorised by the scope guard", not "swept coverage":
+// discovery probes IPv4 only, so an IPv6 entry (fe80::/10, fc00::/7, ::1) can
+// be authorised and recorded here without ever being probed.
+type ScanScope struct {
+	// AuthorisedScope is every prefix the run was allowed to probe, canonical
+	// (masked; an IPv4-mapped IPv6 entry unmapped), de-duplicated, in input
+	// order. Never nil: empty means nothing in the requested scope was scannable.
+	AuthorisedScope []string `json:"authorised_scope"`
+	// ScopeOverrideUsed is true only when the override for non-private address
+	// space was given AND a non-private entry needed it.
+	ScopeOverrideUsed bool `json:"scope_override_used"`
 }
 
 // ScanMetadata records the pinned fingerprint-database versions used for a scan

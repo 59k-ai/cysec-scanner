@@ -294,6 +294,10 @@
         <translation>Der Scanner konnte dieses Ziel nicht verwenden: %1. Korrigieren Sie das Netzwerk und starten Sie erneut.</translation>
     </message>
     <message>
+        <source>The scanner refused this range because it contains public addresses. Scan only networks you own or have written permission to test. For a range outside your local subnet, tick &quot;I am authorised to scan this network&quot; before starting.</source>
+        <translation>Der Scanner hat diesen Bereich abgelehnt, weil er öffentliche Adressen enthält. Scannen Sie nur Netzwerke, die Ihnen gehören oder für die Sie eine schriftliche Erlaubnis zum Testen haben. Bei einem Bereich außerhalb Ihres lokalen Subnetzes setzen Sie vor dem Start das Häkchen bei &quot;Ich bin berechtigt, dieses Netzwerk zu scannen&quot;.</translation>
+    </message>
+    <message>
         <source>The scan stopped unexpectedly (exit code %1). Hosts found so far are kept; you can export them as partial results. See the log for details.</source>
         <translation>Der Scan wurde unerwartet beendet (Exit-Code %1). Die bisher gefundenen Hosts bleiben erhalten; Sie können sie als Teilergebnisse exportieren. Details finden Sie im Protokoll.</translation>
     </message>

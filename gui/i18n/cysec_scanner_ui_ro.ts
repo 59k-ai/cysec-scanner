@@ -297,6 +297,10 @@
         <translation>Scanerul nu a putut folosi această țintă: %1. Corectați rețeaua și porniți din nou.</translation>
     </message>
     <message>
+        <source>The scanner refused this range because it contains public addresses. Scan only networks you own or have written permission to test. For a range outside your local subnet, tick &quot;I am authorised to scan this network&quot; before starting.</source>
+        <translation>Scannerul a refuzat acest interval deoarece conține adrese publice. Scanați doar rețele pe care le dețineți sau pentru care aveți permisiunea scrisă de a le testa. Pentru un interval din afara subrețelei locale, bifați &quot;Sunt autorizat să scanez această rețea&quot; înainte de pornire.</translation>
+    </message>
+    <message>
         <source>The scan stopped unexpectedly (exit code %1). Hosts found so far are kept; you can export them as partial results. See the log for details.</source>
         <translation>Scanarea s-a oprit neașteptat (cod de ieșire %1). Gazdele găsite până acum sunt păstrate; le puteți exporta ca rezultate parțiale. Consultați jurnalul pentru detalii.</translation>
     </message>

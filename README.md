@@ -56,6 +56,39 @@ Without administrator rights, two other sources still apply:
 randomized ("private Wi-Fi address", locally administered) have a MAC but no
 vendor, because such addresses are not registered with the IEEE.
 
+## Scan scope
+
+By default the engine refuses any scope outside private address space. The
+accepted ranges are 10.0.0.0/8, 172.16.0.0/12 and 192.168.0.0/16 (RFC 1918),
+100.64.0.0/10 (shared address space, CGNAT), 169.254.0.0/16 (link-local),
+127.0.0.0/8 (loopback), fc00::/7 (IPv6 unique local), fe80::/10 (IPv6
+link-local) and ::1. A range counts as private only if it lies wholly inside
+one of them, so 10.0.0.0/7 is refused.
+
+- The check also covers an auto-detected subnet: on a host with a public
+  interface address, running without `--cidr` is refused.
+- A list with even one non-private entry is refused as a whole: exit code 2,
+  no payload written, and a `scope refused` line on stderr naming the entries.
+- `--allow-public-scope` authorises non-private ranges. Use it only for address
+  space you own or hold written authorisation to scan. Each use is logged to
+  stderr as a structured `scope override used` line with the authorised scope,
+  and the final `payload written` line carries `authorised_scope` and
+  `scope_override_used`. Library consumers set `scanner.Config.AllowPublicScope`;
+  `scanner.CheckScope` returns the same decision for logging before a run.
+- The v8 evidence payload the CLI writes does not record the scope: v8 has no
+  field for it. Keep the stderr log with the payload if you need a record of
+  what was authorised. Library consumers get the decision on the returned
+  value as `payload.Payload.ScanScope` (never marshalled into v8 output); payload
+  schema v9 carries it as `scan_metadata.authorised_scope` and
+  `scan_metadata.scope_override_used`.
+- `authorised_scope` records what the guard authorised, not what was swept.
+  Discovery probes IPv4 only, so an IPv6 entry such as fe80::/10 or fc00::/7
+  can be authorised and recorded but is never probed. Do not read the record
+  as swept coverage.
+- The scope is resolved once. Without `--cidr`, discovery sweeps the
+  auto-detected prefixes the guard checked; an interface that comes up after
+  the check is not swept.
+
 ## Downloads
 
 Every release on the

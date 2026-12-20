@@ -61,6 +61,10 @@ We will not take legal action against researchers who:
 - Third-party dependencies. Report those upstream, and please tell us too if cysec-scanner is affected.
 - 59k's hosted services. Report those to the same address; they follow a separate process.
 
+## Scan scope guard
+
+Following an external security review (finding F4), the engine scans only private address space by default (RFC 1918, RFC 6598 shared address space, IPv4 and IPv6 link-local, loopback, IPv6 unique local). Any other range, including an auto-detected public subnet, is refused before a single probe is sent, and a list with one non-private entry is refused as a whole. The explicit `--allow-public-scope` flag (`scanner.Config.AllowPublicScope` for library consumers) lifts the refusal; each use is logged with the authorised scope. Reports that bypass this guard are in scope.
+
 ## Release integrity
 
 Signed checksums and a CycloneDX software bill of materials (SBOM) for every release are planned. Until they ship, build from a tagged commit. Dependency licences are checked in CI (`go-licenses`), and reachable Go vulnerabilities are checked in CI (`govulncheck`).

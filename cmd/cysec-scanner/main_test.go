@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/59k-ai/cysec-scanner/payload"
+	"github.com/59k-ai/cysec-scanner/scanner"
 )
 
 // legacyKeys is the locked key set of every legacy NDJSON line (the Python
@@ -23,6 +25,9 @@ import (
 var legacyKeys = []string{"agent", "assets", "errors", "kind", "phase", "seq", "ts", "warnings"}
 
 // emptyStdin is a stdin that is already at EOF, like "</dev/null".
+// Scan invocations below use TEST-NET-1 (RFC 5737): non-routable but not
+// private, so they pass --allow-public-scope explicitly (external review F4).
+
 func emptyStdin() io.Reader { return strings.NewReader("") }
 
 func ndjsonLines(t *testing.T, out []byte) []map[string]json.RawMessage {
@@ -90,7 +95,7 @@ func readStrictPayload(t *testing.T, path string) (payload.Payload, map[string]j
 func TestLegacyStdoutUnchanged(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "p.json")
 	var stdout, stderr bytes.Buffer
-	code := run([]string{"--payload-out", out, "--cidr", "192.0.2.1/32"}, emptyStdin(), &stdout, &stderr)
+	code := run([]string{"--payload-out", out, "--cidr", "192.0.2.1/32", "--allow-public-scope"}, emptyStdin(), &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("exit = %d, stderr=%s", code, stderr.String())
 	}
@@ -115,7 +120,7 @@ func TestLegacyStdoutUnchanged(t *testing.T) {
 func TestDetailedEvents(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "p.json")
 	var stdout, stderr bytes.Buffer
-	code := run([]string{"--payload-out", out, "--cidr", "192.0.2.1/32", "--events=detailed"}, emptyStdin(), &stdout, &stderr)
+	code := run([]string{"--payload-out", out, "--cidr", "192.0.2.1/32", "--events=detailed", "--allow-public-scope"}, emptyStdin(), &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("exit = %d, stderr=%s", code, stderr.String())
 	}
@@ -163,7 +168,7 @@ func TestCancelOnStdinEOFWritesPartialPayload(t *testing.T) {
 	pr, pw := io.Pipe()
 	_ = pw.Close()
 	var stdout, stderr bytes.Buffer
-	code := run([]string{"--payload-out", out, "--cancel-on-stdin-eof", "--events=detailed", "--cidr", "192.0.2.0/24"}, pr, &stdout, &stderr)
+	code := run([]string{"--payload-out", out, "--cancel-on-stdin-eof", "--events=detailed", "--cidr", "192.0.2.0/24", "--allow-public-scope"}, pr, &stdout, &stderr)
 	if code != 130 {
 		t.Fatalf("exit = %d, want 130; stderr=%s", code, stderr.String())
 	}
@@ -191,7 +196,7 @@ func TestStdinEOFIgnoredWithoutFlag(t *testing.T) {
 	pr, pw := io.Pipe()
 	_ = pw.Close()
 	var stdout, stderr bytes.Buffer
-	if code := run([]string{"--payload-out", out, "--cidr", "192.0.2.1/32"}, pr, &stdout, &stderr); code != 0 {
+	if code := run([]string{"--payload-out", out, "--cidr", "192.0.2.1/32", "--allow-public-scope"}, pr, &stdout, &stderr); code != 0 {
 		t.Fatalf("exit = %d, want 0; stderr=%s", code, stderr.String())
 	}
 	pl, _ := readStrictPayload(t, out)
@@ -338,5 +343,116 @@ func TestWritePayloadOwnerOnly(t *testing.T) {
 	want = append(want, '\n')
 	if !bytes.Equal(got, want) {
 		t.Fatalf("pre-existing payload content not replaced:\n%s", got)
+	}
+}
+
+// fakeRunScan replaces the scan seam so scope tests send no probe; it counts
+// calls so refusal tests can prove the engine was never reached.
+func fakeRunScan(t *testing.T) *int {
+	t.Helper()
+	calls := 0
+	prev := runScan
+	runScan = func(_ context.Context, _ scanner.Config, _ scanner.ProgressSink) (payload.Payload, error) {
+		calls++
+		return payload.Payload{SchemaVersion: payload.SchemaVersion}, nil
+	}
+	t.Cleanup(func() { runScan = prev })
+	return &calls
+}
+
+func TestRunRefusesPublicScope(t *testing.T) {
+	calls := fakeRunScan(t)
+	out := filepath.Join(t.TempDir(), "p.json")
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"--cidr", "8.8.8.0/24", "--payload-out", out}, emptyStdin(), &stdout, &stderr)
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2; stderr=%s", code, stderr.String())
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Errorf("payload file exists after refusal (stat err = %v)", err)
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("stdout not empty on refusal: %q", stdout.String())
+	}
+	for _, want := range []string{"scope refused", "8.8.8.0/24", "--allow-public-scope"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr missing %q: %s", want, stderr.String())
+		}
+	}
+	if *calls != 0 {
+		t.Errorf("scan engine called %d times on refusal", *calls)
+	}
+}
+
+func TestRunRefusesMixedScope(t *testing.T) {
+	calls := fakeRunScan(t)
+	out := filepath.Join(t.TempDir(), "p.json")
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"--cidr", "10.0.0.0/24", "--cidr", "8.8.8.0/24", "--payload-out", out}, emptyStdin(), &stdout, &stderr)
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2; stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "refused=[8.8.8.0/24]") {
+		t.Errorf("stderr does not list only 8.8.8.0/24 as refused: %s", stderr.String())
+	}
+	if *calls != 0 {
+		t.Errorf("scan engine called %d times on refusal", *calls)
+	}
+}
+
+func TestRunPrivateScopeNotRefused(t *testing.T) {
+	calls := fakeRunScan(t)
+	out := filepath.Join(t.TempDir(), "p.json")
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"--cidr", "10.255.255.254/32", "--payload-out", out}, emptyStdin(), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	for _, bad := range []string{"scope refused", "scope override used"} {
+		if strings.Contains(stderr.String(), bad) {
+			t.Errorf("stderr unexpectedly contains %q: %s", bad, stderr.String())
+		}
+	}
+	if *calls != 1 {
+		t.Errorf("scan engine called %d times, want 1", *calls)
+	}
+}
+
+func TestRunAllowPublicScopeLogsOverride(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "p.json")
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"--allow-public-scope", "--cidr", "192.0.2.1/32", "--payload-out", out}, emptyStdin(), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	for _, want := range []string{
+		`msg="scope override used"`, "authorised_scope=", "public_entries=",
+		"override_flag=--allow-public-scope", "scope_override_used=true",
+	} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr missing %q: %s", want, stderr.String())
+		}
+	}
+	var written string
+	for _, line := range strings.Split(stderr.String(), "\n") {
+		if strings.Contains(line, `msg="payload written"`) {
+			written = line
+		}
+	}
+	if !strings.Contains(written, "scope_override_used=true") || !strings.Contains(written, "authorised_scope=") {
+		t.Errorf("payload written line lacks the scope record: %q", written)
+	}
+}
+
+func TestRunScopeGuardSkipsInfoModes(t *testing.T) {
+	for _, mode := range []string{"--version", "--describe"} {
+		var stdout, stderr bytes.Buffer
+		code := run([]string{mode, "--cidr", "8.8.8.0/24"}, emptyStdin(), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("%s exit = %d, want 0; stderr=%s", mode, code, stderr.String())
+		}
+		if strings.Contains(stderr.String(), "scope") {
+			t.Errorf("%s logged a scope line: %s", mode, stderr.String())
+		}
 	}
 }

@@ -77,6 +77,9 @@ public:
         NotAuthorized,
         ProtocolMismatch,
         ServerNotTrusted,
+        // Phase 16 (F4): the engine refused a non-private scope (exit 2,
+        // "scope refused"), e.g. a public target without the tick.
+        ScopeRefused,
     };
     Q_ENUM(Failure)
 
@@ -114,7 +117,10 @@ public:
     bool hasUnexportedResults() const;
     QStringList scope() const;
 
-    Q_INVOKABLE void start(const QStringList &cidrs, const QString &portSpec, bool probeFragile);
+    // authorised is the D-11 tick. It becomes --allow-public-scope only when
+    // the scope also contains non-private space (Phase 16 follow-up).
+    Q_INVOKABLE void start(const QStringList &cidrs, const QString &portSpec, bool probeFragile,
+                           bool authorised = false);
     Q_INVOKABLE void stop();
     Q_INVOKABLE void markExported();
     Q_INVOKABLE void discardResults();
@@ -177,6 +183,7 @@ private:
     void resetResults();
     bool isActive() const;
     QString lastDiagnostic() const;
+    bool scopeRefused() const;
 
     QElapsedTimer m_elapsed;
     // Wall-clock start of an attached run (ms since epoch), -1 when the

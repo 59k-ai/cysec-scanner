@@ -20,7 +20,8 @@ import (
 
 // consumerScope is a non-routable TEST-NET-1 (RFC 5737) single-host scope: the
 // pipeline runs end-to-end but finds no live host, keeping the proof fast and
-// deterministic and touching no real network host.
+// deterministic and touching no real network host. TEST-NET-1 is non-routable
+// but not private, so the run sets the explicit AllowPublicScope override.
 var consumerScope = []string{"192.0.2.1/32"}
 
 // assertStrictValid is the consumer-side copy of the objective's four-point
@@ -104,7 +105,7 @@ func TestConsumerDrivesRun(t *testing.T) {
 	var events []progress.Event
 	sink := func(ev progress.Event) { events = append(events, ev) }
 
-	cfg := scanner.Config{CIDRs: consumerScope}
+	cfg := scanner.Config{CIDRs: consumerScope, AllowPublicScope: true}
 	pl, err := scanner.Run(context.Background(), cfg, sink)
 	if err != nil {
 		t.Fatalf("scanner.Run: %v", err)

@@ -16,7 +16,8 @@ import QtQuick.Layouts
 // speed tier is offered (D-12, deferred). A target outside every
 // detected local network needs the authorisation tick before Start is
 // enabled (D-11). The tick is reset on every edit of the target and is
-// never stored or sent anywhere.
+// never stored. It travels with the start request only, where the session
+// turns it into --allow-public-scope for non-private scope (Phase 16).
 //
 // Public surface fixed by plan 13-07. Additive (plan 13-16): targetText,
 // customPorts, startEnabled, needsAuthorisation and focusTarget().
@@ -27,7 +28,9 @@ Item {
     property bool running: false
     property bool stopping: false
 
-    signal startRequested(var cidrs, string portSpec, bool probeFragile)
+    // authorised: the D-11 tick was required and set. The session turns it
+    // into --allow-public-scope only for non-private scope (Phase 16).
+    signal startRequested(var cidrs, string portSpec, bool probeFragile, bool authorised)
     signal stopRequested()
 
     // Current raw text of the target field.
@@ -90,7 +93,8 @@ Item {
         function requestStart() {
             if (!root.startEnabled)
                 return
-            root.startRequested(d.targets.cidrs, d.ports.ports ?? "", probeCheck.checked)
+            root.startRequested(d.targets.cidrs, d.ports.ports ?? "", probeCheck.checked,
+                                d.requiresAuth && authCheck.checked)
         }
     }
 

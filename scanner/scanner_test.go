@@ -17,7 +17,8 @@ import (
 // testScope is a non-routable TEST-NET-1 (RFC 5737) single-host scope: the
 // pipeline runs end-to-end but finds no live host, so the tests stay fast and
 // deterministic and touch no real network host while still exercising every
-// default stage and the full payload-assembly path.
+// default stage and the full payload-assembly path. TEST-NET-1 is non-routable
+// but not private, so these runs set the explicit AllowPublicScope override.
 var testScope = []string{"192.0.2.1/32"}
 
 // assertStrictValid implements the four-point "strict-valid payload" check
@@ -99,7 +100,7 @@ func assertStrictValid(t *testing.T, pl payload.Payload) {
 // TestRunDefaultPayloadStrictValid proves Run with nil ExtraStages returns a
 // strict-valid v6 payload end-to-end.
 func TestRunDefaultPayloadStrictValid(t *testing.T) {
-	pl, err := Run(context.Background(), Config{CIDRs: testScope}, nil)
+	pl, err := Run(context.Background(), Config{CIDRs: testScope, AllowPublicScope: true}, nil)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -116,7 +117,7 @@ func TestRunCanceledContextRunsZeroStageBodies(t *testing.T) {
 	var events []progress.Event
 	sink := func(ev progress.Event) { events = append(events, ev) }
 
-	_, err := Run(ctx, Config{CIDRs: testScope}, sink)
+	_, err := Run(ctx, Config{CIDRs: testScope, AllowPublicScope: true}, sink)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run err = %v, want context.Canceled", err)
 	}
@@ -141,7 +142,7 @@ func TestRunExtraStageSeesScanContext(t *testing.T) {
 		return nil
 	}
 
-	pl, err := Run(context.Background(), Config{CIDRs: testScope, ExtraStages: []Stage{extra}}, nil)
+	pl, err := Run(context.Background(), Config{CIDRs: testScope, AllowPublicScope: true, ExtraStages: []Stage{extra}}, nil)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -190,7 +191,7 @@ func TestRunExtraStageWidenedFacadeEmits(t *testing.T) {
 		return nil
 	}
 
-	pl, err := Run(context.Background(), Config{CIDRs: testScope, ExtraStages: []Stage{extra}}, nil)
+	pl, err := Run(context.Background(), Config{CIDRs: testScope, AllowPublicScope: true, ExtraStages: []Stage{extra}}, nil)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -220,7 +221,7 @@ func TestRunSinkSequence(t *testing.T) {
 	var events []progress.Event
 	sink := func(ev progress.Event) { events = append(events, ev) }
 
-	if _, err := Run(context.Background(), Config{CIDRs: testScope}, sink); err != nil {
+	if _, err := Run(context.Background(), Config{CIDRs: testScope, AllowPublicScope: true}, sink); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 
@@ -277,7 +278,7 @@ func TestStandaloneSmoke(t *testing.T) {
 	if got := len(DefaultStages()); got != 3 {
 		t.Fatalf("DefaultStages() = %d stages, want exactly 3 (the proprietary stage must be absent, LIB-03)", got)
 	}
-	pl, err := Run(context.Background(), Config{CIDRs: testScope}, nil)
+	pl, err := Run(context.Background(), Config{CIDRs: testScope, AllowPublicScope: true}, nil)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -295,7 +296,7 @@ func TestRunCancelReturnsPartialPayload(t *testing.T) {
 		cancel()
 		return ctx.Err()
 	}
-	pl, err := Run(ctx, Config{CIDRs: testScope, ExtraStages: []Stage{extra}}, nil)
+	pl, err := Run(ctx, Config{CIDRs: testScope, AllowPublicScope: true, ExtraStages: []Stage{extra}}, nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run err = %v, want context.Canceled", err)
 	}
@@ -317,7 +318,7 @@ func TestRunCancelReturnsPartialPayload(t *testing.T) {
 func TestRunPreCancelledReturnsMarkedEmptyPayload(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	pl, err := Run(ctx, Config{CIDRs: testScope}, nil)
+	pl, err := Run(ctx, Config{CIDRs: testScope, AllowPublicScope: true}, nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run err = %v, want context.Canceled", err)
 	}
@@ -334,7 +335,7 @@ func TestRunPreCancelledReturnsMarkedEmptyPayload(t *testing.T) {
 // pre-v7 contract: the zero payload plus the error.
 func TestRunFailureReturnsZeroPayload(t *testing.T) {
 	extra := func(context.Context, *ScanContext) error { return errors.New("boom") }
-	pl, err := Run(context.Background(), Config{CIDRs: testScope, ExtraStages: []Stage{extra}}, nil)
+	pl, err := Run(context.Background(), Config{CIDRs: testScope, AllowPublicScope: true, ExtraStages: []Stage{extra}}, nil)
 	if err == nil || err.Error() != "boom" {
 		t.Fatalf("Run err = %v, want boom", err)
 	}
@@ -346,7 +347,7 @@ func TestRunFailureReturnsZeroPayload(t *testing.T) {
 // TestRunSuccessScanStatusNull proves a completed run leaves scan_status nil
 // (JSON null = complete scan).
 func TestRunSuccessScanStatusNull(t *testing.T) {
-	pl, err := Run(context.Background(), Config{CIDRs: testScope}, nil)
+	pl, err := Run(context.Background(), Config{CIDRs: testScope, AllowPublicScope: true}, nil)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
