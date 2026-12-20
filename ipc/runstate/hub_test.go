@@ -185,9 +185,13 @@ func TestSlowConsumer(t *testing.T) {
 		}
 	}()
 
-	start := time.Now()
+	// Only the time inside Publish counts: the pacing sleeps below are the
+	// test's own and can add up to more than a second on a slow runner.
+	var publishing time.Duration
 	for i := 0; i < n; i++ {
+		start := time.Now()
 		h.Publish(stageEv(i, "port", i, n))
+		publishing += time.Since(start)
 		// Pace the publisher on the reading subscriber only, so the test
 		// proves the stuck one is dropped rather than racing the reader.
 		deadline := time.Now().Add(time.Second)
@@ -195,8 +199,8 @@ func TestSlowConsumer(t *testing.T) {
 			time.Sleep(10 * time.Microsecond)
 		}
 	}
-	if el := time.Since(start); el >= time.Second {
-		t.Fatalf("publishing %d events took %v, want < 1s", n, el)
+	if publishing >= time.Second {
+		t.Fatalf("publishing %d events took %v, want < 1s", n, publishing)
 	}
 	select {
 	case <-stuck.Lagged():
