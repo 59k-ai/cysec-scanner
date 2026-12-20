@@ -89,6 +89,32 @@ one of them, so 10.0.0.0/7 is refused.
   auto-detected prefixes the guard checked; an interface that comes up after
   the check is not swept.
 
+## Downloads
+
+Every release on the
+[GitHub Releases page](https://github.com/59k-ai/cysec-scanner/releases)
+carries these files (`<version>` is the tag, for example `v0.1.11`):
+
+| File | What it is |
+|---|---|
+| `cysec-scanner-<version>-windows-x64.msi` | Windows installer (GUI + engine) |
+| `cysec-scanner-<version>-windows-x64.zip` | Windows portable zip (GUI + engine) |
+| `cysec-scanner-<version>-macos-universal.dmg` | macOS app, Apple silicon and Intel (GUI + engine) |
+| `cysec-scanner-<version>-x86_64.AppImage` | Linux x86_64 app (GUI + engine) |
+| `cysec-scanner-<version>-linux-{amd64,arm64}.tar.gz` | Engine only, Linux |
+| `cysec-scanner-<version>-windows-{amd64,arm64}.tar.gz` | Engine only, Windows |
+| `cysec-scanner-<version>-darwin-{amd64,arm64}.tar.gz` | Engine only, macOS |
+| `SHA256SUMS` | SHA-256 of every file above |
+
+Verify what you downloaded before you run it. In the download folder on Linux
+(on macOS use `shasum -a 256 -c SHA256SUMS --ignore-missing`):
+
+```sh
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+Nothing is code-signed yet; a signed `SHA256SUMS` follows in a later release.
+
 ## Install on Windows
 
 Download from the
@@ -135,6 +161,31 @@ Security, find "Cysec Scanner was blocked" and click **Open Anyway**. When the
 first scan starts, allow **Local Network** access; without it, macOS hides
 every other host on the LAN. For MAC addresses, see
 [MAC addresses on macOS](#mac-addresses-on-macos).
+
+## Install on Linux
+
+**AppImage:** `cysec-scanner-<version>-x86_64.AppImage` runs on x86_64 Linux
+with glibc 2.36 or newer (Debian 12, Ubuntu 24.04, Fedora 37 and later) on
+X11 or Wayland. It includes the scan engine and the Qt runtime, so nothing else
+has to be installed:
+
+```sh
+chmod +x cysec-scanner-<version>-x86_64.AppImage
+./cysec-scanner-<version>-x86_64.AppImage
+```
+
+If the system has no FUSE 2 (`libfuse2`), run it with
+`APPIMAGE_EXTRACT_AND_RUN=1` set, or install `libfuse2` (`libfuse2t64` on
+Ubuntu 24.04).
+
+**Engine only:** each `cysec-scanner-<version>-<os>-<arch>.tar.gz` holds the
+static command-line engine (no C library needed) with its licence files and a
+short README. For example, on 64-bit Arm Linux:
+
+```sh
+tar -xzf cysec-scanner-<version>-linux-arm64.tar.gz
+./cysec-scanner-<version>-linux-arm64/cysec-scanner --version
+```
 
 ## License
 
