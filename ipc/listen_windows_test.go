@@ -275,7 +275,12 @@ func TestPipeRejectRemote(t *testing.T) {
 			if err != nil {
 				return
 			}
-			_ = c.Close()
+			// Read the hello before closing: closed at once, the server end races
+			// dialHello's write, which then fails with "The pipe is being closed".
+			go func() {
+				defer c.Close()
+				_, _ = bufio.NewReader(c).ReadString('\n')
+			}()
 		}
 	}()
 	dialHello(t, name)
