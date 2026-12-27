@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/59k-ai/cysec-scanner/internal/capabilities"
+	"github.com/59k-ai/cysec-scanner/internal/fingerprint"
 	"github.com/59k-ai/cysec-scanner/internal/scanstate"
 	"github.com/59k-ai/cysec-scanner/payload"
 )
@@ -218,6 +219,98 @@ func TestRunTargets(t *testing.T) {
 			}
 			if ev["port_scan"] != status || ev["port_scan_reason"] != tc.reason {
 				t.Errorf("evidence = %v, want port_scan %q reason %q", ev, status, tc.reason)
+			}
+		})
+	}
+}
+
+// TestRecordAfterFingerprintStage: the fingerprint stage stamps our light parse
+// with a source of its own, which must not make it win over a named identity.
+// Recording before or after that stage gives the same services.
+func TestRecordAfterFingerprintStage(t *testing.T) {
+	str := func(s string) *string { return &s }
+	conf := 0.9
+	banner := map[int]string{80: "HTTP/1.0 200 OK\r\nServer: Zzyzx-Unlisted"}
+	named := []Found{{Service: payload.ServiceItem{Port: 80, Product: str("Zzyzx"), ServiceVersion: str("4"),
+		ServiceIdentitySource: str("tool 1"), ServiceIdentityConfidence: &conf}}}
+	run := func(steps ...func(*scanstate.ScanState)) payload.AssetItem {
+		st := scanstate.New("full", "engine/test")
+		seedAsset(st, recordIP)
+		record(t, st, found(banner, 80))
+		for _, step := range steps {
+			step(st)
+		}
+		return st.Assets()[0]
+	}
+	fp := func(st *scanstate.ScanState) {
+		if err := fingerprint.Run(context.Background(), st, capabilities.Capabilities{}, fingerprint.Options{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec := func(st *scanstate.ScanState) { record(t, st, named) }
+
+	if s := run(fp).Services[0]; s.ServiceIdentitySource == nil || *s.ServiceIdentitySource != classifySource {
+		t.Fatalf("precondition: the fingerprint stage left %+v, want a %s identity", s, classifySource)
+	}
+	before, after := run(rec, fp), run(fp, rec)
+	if !reflect.DeepEqual(after, before) {
+		t.Errorf("recorded after: %+v %v\nrecorded before: %+v %v", after.Services, after.Classification, before.Services, before.Classification)
+	}
+	if s := after.Services[0]; s.Product == nil || *s.Product != "Zzyzx" || *s.ServiceIdentitySource != "tool 1" {
+		t.Errorf("service = %+v, want the named identity", s)
+	}
+}
+
+// TestRunClearsNotScanned: a completed scan ends an earlier "not scanned" note,
+// with or without an open port; a cancelled one does not. An asset without the
+// note gets no extra observer event.
+func TestRunClearsNotScanned(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		noted, open  bool
+		cancel       bool
+		wantNote     bool
+		wantNotified int
+	}{
+		{name: "open port", noted: true, open: true, wantNotified: 1},
+		{name: "no open port", noted: true, wantNotified: 1},
+		{name: "cancelled", noted: true, cancel: true, wantNote: true},
+		{name: "cancelled with an open port", noted: true, open: true, cancel: true, wantNote: true, wantNotified: 1},
+		{name: "no note, no open port"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			swapProbe(t, func(context.Context, string, int, Tier) (probeOutcome, bannerResult) {
+				if tc.cancel {
+					cancel()
+				}
+				if tc.open {
+					return outcomeOpen, bannerResult{}
+				}
+				return outcomeRefused, bannerResult{}
+			})
+			st := scanstate.New("full", "engine/test")
+			seedAsset(st, recordIP)
+			if tc.noted {
+				markNotScanned(st, "ip:"+recordIP, payload.PortScanReasonNotDue)
+			}
+			notified := 0
+			st.SetObserver(&scanstate.Observer{OnAsset: func(payload.AssetItem) { notified++ }})
+			if err := Run(ctx, st, capabilities.Capabilities{}, Options{Tier: fastTier, Ports: []int{22}}); err != nil {
+				t.Fatal(err)
+			}
+			ev := evidenceOf(st.Assets()[0])
+			_, status := ev["port_scan"]
+			_, reason := ev["port_scan_reason"]
+			if status != tc.wantNote || reason != tc.wantNote {
+				t.Errorf("evidence = %v, want note %t", ev, tc.wantNote)
+			}
+			if ev["l2_segment"] != "routed" {
+				t.Errorf("other evidence was lost: %v", ev)
+			}
+			if notified != tc.wantNotified {
+				t.Errorf("observer notified %d times, want %d", notified, tc.wantNotified)
 			}
 		})
 	}

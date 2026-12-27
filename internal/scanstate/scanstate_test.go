@@ -62,7 +62,11 @@ func TestConcurrentAddAsset(t *testing.T) {
 func TestServiceBannersSideChannelIsolated(t *testing.T) {
 	t.Parallel()
 	st := New("full", "engine/test")
-	st.SetServiceBanners("ip:10.0.0.1", map[int]string{22: "SSH-2.0-OpenSSH_9.6p1"})
+	st.AddAsset(payload.AssetItem{ExternalID: "ip:10.0.0.1"})
+	_, _ = st.UpdateAssetBanners("ip:10.0.0.1", func(_ *payload.AssetItem, banners map[int]string) error {
+		banners[22] = "SSH-2.0-OpenSSH_9.6p1"
+		return nil
+	})
 
 	got := st.ServiceBanners("ip:10.0.0.1")
 	if got[22] != "SSH-2.0-OpenSSH_9.6p1" {

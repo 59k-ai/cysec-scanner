@@ -18,7 +18,8 @@ import (
 var (
 	// ErrOutsideScope refuses an address outside ScanContext.Scope.
 	ErrOutsideScope = errors.New("scanner: address outside the approved scope")
-	// ErrAssetExists refuses a second asset with a known ExternalID.
+	// ErrAssetExists refuses a second asset with a known ExternalID or a known
+	// primary IP address.
 	ErrAssetExists = errors.New("scanner: asset already recorded")
 	// ErrAssetNotFound reports an ExternalID no recorded asset has.
 	ErrAssetNotFound = errors.New("scanner: no such asset")
@@ -65,13 +66,16 @@ func (sc *ScanContext) Scope() []string {
 
 // AddAsset records an asset the consumer discovered. It returns ErrOutsideScope
 // when the IP address or any alias address is outside Scope, or is not a plain
-// IP address, and ErrAssetExists when the ExternalID is already recorded. A
-// refused asset leaves no trace.
+// IP address. It returns ErrAssetExists when a recorded asset has the same
+// ExternalID or the same IPAddress, compared in canonical form, so one host
+// cannot be recorded under two ids. Aliases do not count, and neither does an
+// IPv6 link-local address: two devices on two links may both have it, so there
+// only the ExternalID decides. A refused asset leaves no trace.
 //
 // An asset without any address is accepted: a device seen only on layer 2 has
-// none, and nothing can connect to it. Addresses, services and classification
-// are copied, so later writes to a do not reach the record. An IPv4-mapped IPv6
-// address is recorded in its IPv4 form. Safe for concurrent stages.
+// none, and nothing can connect to it. The asset is copied in depth, so later
+// writes to a do not reach the record. An IPv4-mapped IPv6 address is recorded
+// in its IPv4 form. Safe for concurrent stages.
 func (sc *ScanContext) AddAsset(a payload.AssetItem) error {
 	if a.ExternalID == "" {
 		return errors.New("scanner: asset has no external id")
@@ -96,7 +100,7 @@ func (sc *ScanContext) AddAsset(a payload.AssetItem) error {
 	}
 	a.NetworkAliases = aliases
 	if !sc.st.AddAssetIfNew(a) {
-		return fmt.Errorf("%w: %q", ErrAssetExists, a.ExternalID)
+		return fmt.Errorf("%w: external id %q or its address", ErrAssetExists, a.ExternalID)
 	}
 	return nil
 }
@@ -131,7 +135,8 @@ func (sc *ScanContext) inScope(addr netip.Addr) bool {
 // an asset whose address is outside Scope or that has no address. An error
 // means nothing was recorded. An empty list changes nothing. It does not touch
 // the port_scan evidence keys: the caller knows whether its scan was complete.
-// Safe for concurrent stages.
+// Banners recorded after the fingerprint stage are classified but no longer
+// matched against its database. Safe for concurrent stages.
 func (sc *ScanContext) RecordOpenPorts(externalID string, ports []OpenPort) error {
 	found := make([]portscan.Found, 0, len(ports))
 	for _, p := range ports {

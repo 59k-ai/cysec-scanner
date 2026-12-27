@@ -163,18 +163,20 @@ func Run(ctx context.Context, st *scanstate.ScanState, caps capabilities.Capabil
 			adjustRate(opts.Tier, limiter, window)
 			remaining[it.assetID]--
 			var ready []openPort
-			finalizeNow := false
+			finalizeNow, complete := false, false
 			if remaining[it.assetID] == 0 && !finalized[it.assetID] {
 				finalized[it.assetID] = true
 				finalizeNow = true
+				// A probe the cancellation cut short says nothing about its port.
+				complete = ctx.Err() == nil
 				ready = append([]openPort(nil), openByAsset[it.assetID]...)
 			}
 			mu.Unlock()
 
 			// Observer-facing calls happen outside mu (T-13-19): finalizeAsset
 			// enters the accumulator lock and notifies the observer.
-			if finalizeNow && len(ready) > 0 {
-				finalizeAsset(st, it.assetID, ready)
+			if finalizeNow {
+				finalizeAsset(st, it.assetID, ready, complete)
 			}
 			st.ReportProgress("port", int(done.Add(1)), total)
 		}(it)
@@ -193,7 +195,7 @@ func Run(ctx context.Context, st *scanstate.ScanState, caps capabilities.Capabil
 	sort.Strings(pending)
 	for _, id := range pending {
 		finalized[id] = true
-		finalizeAsset(st, id, openByAsset[id])
+		finalizeAsset(st, id, openByAsset[id], false)
 	}
 	return nil
 }
@@ -257,8 +259,10 @@ func markNotScanned(st *scanstate.ScanState, externalID, reason string) {
 }
 
 // finalizeAsset hands one asset's open ports, as probed by this stage, to the
-// shared merge (see mergeOpenPorts).
-func finalizeAsset(st *scanstate.ScanState, externalID string, ports []openPort) {
+// shared merge (see mergeOpenPorts). complete says that every port was probed; it
+// ends a port_scan gap an earlier stage or run of this stage noted. Without an
+// open port or such a note nothing changes and the observer hears nothing.
+func finalizeAsset(st *scanstate.ScanState, externalID string, ports []openPort, complete bool) {
 	found := make([]Found, 0, len(ports))
 	for _, op := range ports {
 		found = append(found, Found{
@@ -267,10 +271,27 @@ func finalizeAsset(st *scanstate.ScanState, externalID string, ports []openPort)
 		})
 	}
 	_, _ = st.UpdateAssetBanners(externalID, func(a *payload.AssetItem, banners map[int]string) error {
-		mergeOpenPorts(a, banners, found)
+		noted := false
+		if complete && a.Classification != nil {
+			_, noted = a.Classification.Evidence[payload.EvidencePortScan]
+		}
+		if len(found) == 0 && !noted {
+			return errUnchanged
+		}
+		if len(found) > 0 {
+			mergeOpenPorts(a, banners, found)
+		}
+		if noted {
+			a.Classification = scanstate.CopyClassification(a.Classification)
+			delete(a.Classification.Evidence, payload.EvidencePortScan)
+			delete(a.Classification.Evidence, payload.EvidencePortScanReason)
+		}
 		return nil
 	})
 }
+
+// errUnchanged tells the accumulator that an update changed nothing.
+var errUnchanged = errors.New("portscan: asset unchanged")
 
 // aggregateHints reduces the per-port banner hints to a single product hint and a
 // single OS cue by ascending-port precedence: the lowest-numbered open port that
@@ -296,15 +317,15 @@ func aggregateHints(openPorts []int, hint func(port int) (productHint, osCue str
 
 // serviceIdentityProvenance emits the D-08 source/confidence labels for every
 // service that carries a parsed product or service version. A service whose
-// identity names its own source is left out: it is not our parse. This is the single
-// place the port stage labels a Phase-4 product/version value (low confidence,
+// identity names its own source is left out: it is not our parse. This is the
+// single place the port stage labels a Phase-4 product/version value (low confidence,
 // source "port-banner-v1") — written onto the classification evidence map, never
 // a new wire field. It returns an empty map when nothing parsed, which is the
 // reality until the banner parser is filled in a later plan.
 func serviceIdentityProvenance(services []payload.ServiceItem) map[string]string {
 	out := map[string]string{}
 	for _, s := range services {
-		if (s.Product == nil && s.ServiceVersion == nil) || s.ServiceIdentitySource != nil {
+		if (s.Product == nil && s.ServiceVersion == nil) || namesSource(s) {
 			continue
 		}
 		port := strconv.Itoa(s.Port)

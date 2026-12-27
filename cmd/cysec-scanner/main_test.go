@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/59k-ai/cysec-scanner/payload"
+	"github.com/59k-ai/cysec-scanner/progress"
 	"github.com/59k-ai/cysec-scanner/scanner"
 )
 
@@ -454,5 +455,47 @@ func TestRunScopeGuardSkipsInfoModes(t *testing.T) {
 		if strings.Contains(stderr.String(), "scope") {
 			t.Errorf("%s logged a scope line: %s", mode, stderr.String())
 		}
+	}
+}
+
+// TestRunLogsAutoDetectFallback proves the default mode says on stderr that the
+// auto-detected scope is only the fallback, exactly once, and that stdout keeps
+// the legacy event stream. A real enumeration logs nothing.
+func TestRunLogsAutoDetectFallback(t *testing.T) {
+	prevCheck, prevRun := checkScope, runScan
+	t.Cleanup(func() { checkScope, runScan = prevCheck, prevRun })
+	runScan = func(_ context.Context, _ scanner.Config, sink scanner.ProgressSink) (payload.Payload, error) {
+		sink(progress.Event{Kind: progress.PhaseStart, Phase: "collect"})
+		return payload.NewEmpty("full", "engine/test"), nil
+	}
+	streams := map[bool]string{}
+	for _, fellBack := range []bool{false, true} {
+		checkScope = func([]string, bool) (scanner.ScopeDecision, error) {
+			return scanner.ScopeDecision{Authorised: []string{"192.168.7.0/24"}, AutoDetected: true, AutoDetectFallback: fellBack}, nil
+		}
+		var stdout, stderr bytes.Buffer
+		out := filepath.Join(t.TempDir(), "payload.json")
+		if code := run([]string{"--payload-out", out}, emptyStdin(), &stdout, &stderr); code != 0 {
+			t.Fatalf("exit %d: %s", code, stderr.String())
+		}
+		streams[fellBack] = stdout.String()
+		var warnings []string
+		for _, line := range strings.Split(stderr.String(), "\n") {
+			if strings.Contains(line, "interfaces could not be listed") {
+				warnings = append(warnings, line)
+			}
+		}
+		if !fellBack {
+			if len(warnings) != 0 {
+				t.Errorf("warned without a fallback: %v", warnings)
+			}
+			continue
+		}
+		if len(warnings) != 1 || !strings.Contains(warnings[0], "WARN") || !strings.Contains(warnings[0], "192.168.7.0/24") {
+			t.Errorf("warnings = %v, want one WARN naming the authorised scope", warnings)
+		}
+	}
+	if streams[true] != streams[false] || streams[true] == "" {
+		t.Errorf("legacy stream changed by the fallback:\n%s\nvs\n%s", streams[true], streams[false])
 	}
 }

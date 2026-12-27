@@ -30,6 +30,7 @@ func Record(st *scanstate.ScanState, externalID string, found []Found, admit fun
 			f.Banner = f.Banner[:maxBannerBytes]
 		}
 		f.Banner = sanitizeBanner([]byte(f.Banner))
+		f.Service = scanstate.CopyService(f.Service)
 		clean = append(clean, f)
 	}
 	return st.UpdateAssetBanners(externalID, func(a *payload.AssetItem, banners map[int]string) error {
@@ -157,12 +158,19 @@ func fillService(dst *payload.ServiceItem, s payload.ServiceItem) bool {
 	if dst.TLSVersion == "" {
 		dst.TLSVersion = s.TLSVersion
 	}
-	if !hasIdentity(s) || (hasIdentity(*dst) && (dst.ServiceIdentitySource != nil || s.ServiceIdentitySource == nil)) {
+	if !hasIdentity(s) || (hasIdentity(*dst) && (namesSource(*dst) || !namesSource(s))) {
 		return false
 	}
 	dst.Product, dst.ServiceVersion, dst.CPE = s.Product, s.ServiceVersion, s.CPE
 	dst.ServiceIdentitySource, dst.ServiceIdentityConfidence = s.ServiceIdentitySource, s.ServiceIdentityConfidence
 	return true
+}
+
+// namesSource reports whether the identity comes from something better than our
+// own light banner parse. The fingerprint stage stamps a light parse it could not
+// improve with classifySource, so that label counts as no source.
+func namesSource(s payload.ServiceItem) bool {
+	return s.ServiceIdentitySource != nil && *s.ServiceIdentitySource != classifySource
 }
 
 // hasIdentity reports whether a service carries any structured identity.

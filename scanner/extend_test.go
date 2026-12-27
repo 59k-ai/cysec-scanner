@@ -306,7 +306,8 @@ func TestAddAssetConcurrentDuplicates(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				err := sc.AddAsset(host(fmt.Sprintf("a%d", i%8), "10.0.0.5"))
+				n := i % 8
+				err := sc.AddAsset(host(fmt.Sprintf("a%d", n), fmt.Sprintf("10.0.0.%d", n+1)))
 				if err != nil && !errors.Is(err, ErrAssetExists) {
 					t.Error(err)
 				}
@@ -319,6 +320,78 @@ func TestAddAssetConcurrentDuplicates(t *testing.T) {
 	}
 }
 
+// TestAddAssetRefusesKnownAddress: one primary address is one asset, whatever
+// the ExternalID, except for link-local IPv6, which is only unique per link.
+func TestAddAssetRefusesKnownAddress(t *testing.T) {
+	withAlias := func(a payload.AssetItem, addr string) payload.AssetItem {
+		a.NetworkAliases = []payload.NetworkAliasItem{{Address: addr}}
+		return a
+	}
+	for _, tc := range []struct {
+		name          string
+		first, second payload.AssetItem
+		exists        bool
+	}{
+		{"same IPv4", host("mac:aa", "10.0.0.5"), host("ip:10.0.0.5", "10.0.0.5"), true},
+		{"mapped form of it", host("mac:aa", "10.0.0.5"), host("b", "::ffff:10.0.0.5"), true},
+		{"IPv4 link-local", host("a", "169.254.1.1"), host("b", "169.254.1.1"), true},
+		{"same IPv6, other spelling", host("a", "fd00::5"), host("b", "fd00:0:0::5"), true},
+		{"IPv6 link-local", host("a", "fe80::1"), host("b", "fe80::1"), false},
+		{"IPv6 link-local, same id", host("a", "fe80::1"), host("a", "fe80::1"), true},
+		{"other address", host("a", "10.0.0.5"), host("b", "10.0.0.6"), false},
+		{"new address is a known alias", withAlias(host("a", "10.0.0.5"), "10.0.0.6"), host("b", "10.0.0.6"), false},
+		{"new alias is a known address", host("a", "10.0.0.5"), withAlias(host("b", "10.0.0.6"), "10.0.0.5"), false},
+		{"no address twice", host("a", ""), host("b", ""), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pl := runStage(t, []string{"10.0.0.0/24", "169.254.0.0/16", "fd00::/64", "fe80::/64"}, func(sc *ScanContext) {
+				mustAdd(t, sc, tc.first)
+				if err := sc.AddAsset(tc.second); errors.Is(err, ErrAssetExists) != tc.exists || (err != nil) != tc.exists {
+					t.Errorf("second AddAsset = %v, want exists %t", err, tc.exists)
+				}
+			})
+			want := 2
+			if tc.exists {
+				want = 1
+			}
+			if len(pl.Assets) != want {
+				t.Errorf("assets = %d, want %d", len(pl.Assets), want)
+			}
+		})
+	}
+}
+
+// TestAddAssetKnownAddressAsRecorded: discovery may have recorded the address in
+// another form, so the recorded side is compared canonically too.
+func TestAddAssetKnownAddressAsRecorded(t *testing.T) {
+	runStage(t, []string{"10.0.0.0/24"}, func(sc *ScanContext) {
+		sc.st.AddAsset(host("mac:aa", "::ffff:10.0.0.5"))
+		if err := sc.AddAsset(host("b", "10.0.0.5")); !errors.Is(err, ErrAssetExists) {
+			t.Errorf("err = %v, want ErrAssetExists", err)
+		}
+	})
+}
+
+// TestAddAssetConcurrentSameAddress: exactly one of many ids wins an address.
+func TestAddAssetConcurrentSameAddress(t *testing.T) {
+	pl := runStage(t, []string{"10.0.0.0/24"}, func(sc *ScanContext) {
+		var wg sync.WaitGroup
+		for i := range 32 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := sc.AddAsset(host(fmt.Sprintf("a%d", i), "10.0.0.5")); err != nil && !errors.Is(err, ErrAssetExists) {
+					t.Error(err)
+				}
+			}()
+		}
+		wg.Wait()
+	})
+	if len(pl.Assets) != 1 {
+		t.Errorf("assets = %d, want 1", len(pl.Assets))
+	}
+}
+
 // TestAddAssetTakesACopy: writing to the caller's value afterwards must not move
 // the recorded asset out of the scope it was checked against.
 func TestAddAssetTakesACopy(t *testing.T) {
@@ -326,7 +399,14 @@ func TestAddAssetTakesACopy(t *testing.T) {
 		a := host("a", "10.0.0.5")
 		a.NetworkAliases = []payload.NetworkAliasItem{{Address: "10.0.0.6"}}
 		a.Classification = &payload.ClassificationEvidence{Evidence: map[string]string{"k": "v"}}
+		mac, product, conf, late := "00:1a:2b:3c:4d:5e", "nginx", 0.9, "Dropbear"
+		a.MACAddress = &mac
+		a.Services = []payload.ServiceItem{{Port: 80, Protocol: "tcp", Product: &product, ServiceIdentityConfidence: &conf}}
 		mustAdd(t, sc, a)
+		if err := sc.RecordOpenPorts("a", []OpenPort{{Port: 22, Service: payload.ServiceItem{Product: &late}}}); err != nil {
+			t.Error(err)
+		}
+		mac, product, conf, late = "changed", "changed", 0, "changed"
 		*a.IPAddress = "8.8.8.8"
 		a.NetworkAliases[0].Address = "8.8.8.8"
 		a.Classification.Evidence["k"] = "changed"
@@ -334,6 +414,12 @@ func TestAddAssetTakesACopy(t *testing.T) {
 	a := pl.Assets[0]
 	if *a.IPAddress != "10.0.0.5" || a.NetworkAliases[0].Address != "10.0.0.6" || a.Classification.Evidence["k"] != "v" {
 		t.Errorf("recorded asset follows the caller's value: %+v", a)
+	}
+	if *a.MACAddress != "00:1a:2b:3c:4d:5e" {
+		t.Errorf("MAC follows the caller's value: %q", *a.MACAddress)
+	}
+	if ssh, web := a.Services[0], a.Services[1]; *ssh.Product != "Dropbear" || *web.Product != "nginx" || *web.ServiceIdentityConfidence != 0.9 {
+		t.Errorf("services follow the caller's values: %q %q %v", *ssh.Product, *web.Product, *web.ServiceIdentityConfidence)
 	}
 }
 

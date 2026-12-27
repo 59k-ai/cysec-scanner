@@ -17,6 +17,7 @@ package scanstate
 
 import (
 	"maps"
+	"net/netip"
 	"slices"
 	"sync"
 
@@ -90,21 +91,46 @@ func (s *ScanState) ReportLog(level, msg string) {
 	}
 }
 
-// copyAsset returns a with its slices, addresses and classification copied, so
-// the result shares none of them with the accumulator.
+// copyAsset returns a deep copy of a: the result shares no slice, map or pointer
+// with the original.
 func copyAsset(a payload.AssetItem) payload.AssetItem {
 	if a.Services != nil {
-		a.Services = append([]payload.ServiceItem{}, a.Services...)
+		services := make([]payload.ServiceItem, len(a.Services))
+		for i, s := range a.Services {
+			services[i] = CopyService(s)
+		}
+		a.Services = services
 	}
 	if a.NetworkAliases != nil {
 		a.NetworkAliases = append([]payload.NetworkAliasItem{}, a.NetworkAliases...)
 	}
-	if a.IPAddress != nil {
-		ip := *a.IPAddress
-		a.IPAddress = &ip
+	a.IPAddress = clonePtr(a.IPAddress)
+	a.MACAddress, a.MACVendor = clonePtr(a.MACAddress), clonePtr(a.MACVendor)
+	a.OSGuess, a.OSGuessSource = clonePtr(a.OSGuess), clonePtr(a.OSGuessSource)
+	a.OSGuessConfidence = clonePtr(a.OSGuessConfidence)
+	a.OSBuild, a.UBR = clonePtr(a.OSBuild), clonePtr(a.UBR)
+	if a.InstalledKbs != nil {
+		a.InstalledKbs = &payload.InstalledKbs{Status: a.InstalledKbs.Status, Kbs: slices.Clone(a.InstalledKbs.Kbs)}
 	}
 	a.Classification = CopyClassification(a.Classification)
 	return a
+}
+
+// clonePtr returns a pointer to a copy of *p, or nil.
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+// CopyService returns a deep copy of s.
+func CopyService(s payload.ServiceItem) payload.ServiceItem {
+	s.ServiceVersion, s.Product, s.CPE = clonePtr(s.ServiceVersion), clonePtr(s.Product), clonePtr(s.CPE)
+	s.ServiceIdentitySource = clonePtr(s.ServiceIdentitySource)
+	s.ServiceIdentityConfidence = clonePtr(s.ServiceIdentityConfidence)
+	return s
 }
 
 // CopyClassification returns a deep copy of c; nil stays nil, for the
@@ -147,13 +173,16 @@ func (s *ScanState) AddAsset(a payload.AssetItem) {
 }
 
 // AddAssetIfNew is AddAsset for an asset that may already be recorded: it
-// reports false, and changes nothing, when an asset has the same ExternalID. The
-// check and the append are one step under the lock. The asset is copied.
+// reports false, and changes nothing, when an asset has the same ExternalID or
+// the same primary address (see primaryAddress; aliases do not count). The check
+// and the append are one step under the lock. The asset is copied.
 func (s *ScanState) AddAssetIfNew(a payload.AssetItem) bool {
 	a = copyAsset(a)
+	addr := primaryAddress(a)
 	s.mu.Lock()
 	for i := range s.pl.Assets {
-		if s.pl.Assets[i].ExternalID == a.ExternalID {
+		known := &s.pl.Assets[i]
+		if known.ExternalID == a.ExternalID || (addr.IsValid() && primaryAddress(*known) == addr) {
 			s.mu.Unlock()
 			return false
 		}
@@ -166,6 +195,24 @@ func (s *ScanState) AddAssetIfNew(a payload.AssetItem) bool {
 		obs.OnAsset(cp)
 	}
 	return true
+}
+
+// primaryAddress returns the canonical IPAddress of a (IPv4-mapped IPv6 as IPv4)
+// when it identifies one device in the whole scan, else the zero Addr. An IPv6
+// link-local address does not: two devices on two links may both have it.
+func primaryAddress(a payload.AssetItem) netip.Addr {
+	if a.IPAddress == nil {
+		return netip.Addr{}
+	}
+	addr, err := netip.ParseAddr(*a.IPAddress)
+	if err != nil {
+		return netip.Addr{}
+	}
+	addr = addr.Unmap()
+	if addr.Is6() && addr.IsLinkLocalUnicast() {
+		return netip.Addr{}
+	}
+	return addr
 }
 
 // SetPortTarget tells the port stage how to treat one asset: a non-empty
@@ -310,20 +357,6 @@ func (s *ScanState) UpdateAssetBanners(externalID string, fn func(a *payload.Ass
 		obs.OnAsset(cp)
 	}
 	return found, err
-}
-
-// SetServiceBanners records, under lock, the text banners the port stage captured
-// for one asset (keyed by port). The map is copied so the caller cannot mutate
-// the stored side-channel after the call. This is OFF-WIRE state the fingerprint
-// stage reads; it is never serialized into the payload.
-func (s *ScanState) SetServiceBanners(externalID string, banners map[int]string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	cp := make(map[int]string, len(banners))
-	for k, v := range banners {
-		cp[k] = v
-	}
-	s.serviceBanners[externalID] = cp
 }
 
 // ServiceBanners returns a copy of the text banners recorded for one asset, or an

@@ -162,6 +162,10 @@ func writePayload(path string, pl payload.Payload) error {
 // the scope guard refuses before the engine is reached, without sending probes.
 var runScan = scanner.Run
 
+// checkScope is the scope guard; a package var so CLI tests can return a
+// decision the test host's own interfaces would not produce.
+var checkScope = scanner.CheckScope
+
 // logScopeRefused writes the structured refusal record for a scope error.
 func logScopeRefused(logger *slog.Logger, err error, autoDetected bool) {
 	var refused []string
@@ -248,7 +252,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	// Scan scope guard (external review F4): refuse non-private scope before
 	// any context, signal handler or probe exists. scanner.Run re-checks.
-	decision, err := scanner.CheckScope([]string(cidrs), *allowPublicScope)
+	decision, err := checkScope([]string(cidrs), *allowPublicScope)
 	if err != nil {
 		if errors.Is(err, scanner.ErrScopeNotPrivate) {
 			logScopeRefused(logger, err, len(cidrs) == 0)
@@ -265,6 +269,11 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			"auto_detected", decision.AutoDetected)
 	} else if *allowPublicScope {
 		logger.Info("scope override flag set but not needed", "authorised_scope", decision.Authorised)
+	}
+	if decision.AutoDetectFallback {
+		logger.Warn("interfaces could not be listed, or none has a usable IPv4 network: scope fell back to one /24, other attached networks may be missing",
+			"authorised_scope", decision.Authorised,
+			"hint", "pass --cidr to set the scope explicitly")
 	}
 
 	// One cancelable context threaded through Run (ENG-01). SIGINT/SIGTERM cancel

@@ -111,8 +111,9 @@ type namedStage struct {
 // Run drives the staged scan to completion and returns the accumulated,
 // Normalize()d payload. It detects runtime capabilities once (ENG-06), assembles
 // the three built-in default stages against the internal accumulator directly
-// (D-02), or their Config.Replace replacements, appends Config.ExtraStages wrapped against the public ScanContext
-// facade in declared order (D-06), then runs them under one cancelable loop:
+// (D-02), or their Config.Replace replacements, appends Config.ExtraStages
+// wrapped against the public ScanContext facade in declared order (D-06), then
+// runs them under one cancelable loop:
 // ctx is checked BEFORE each stage, so a ctx canceled before the first stage
 // runs zero stage bodies, and a stage error short-circuits the rest
 // (feed-forward). Run OWNS progress sequencing (D-08): each Event gets a
