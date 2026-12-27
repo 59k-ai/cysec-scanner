@@ -213,6 +213,28 @@ func ip(t *testing.T, args string) {
 	}
 }
 
+// waitRunning waits until the system shows iface with or without a carrier. It
+// says so a moment after the change.
+func waitRunning(t *testing.T, iface string, want bool) {
+	t.Helper()
+	waitFor(t, fmt.Sprintf("%s running = %t", iface, want), func() bool {
+		i, err := net.InterfaceByName(iface)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return i.Flags&net.FlagRunning != 0 == want
+	})
+}
+
+func waitFor(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); !done(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("not within 10 seconds: %s", what)
+		}
+	}
+}
+
 // openFDs counts the open files of this process.
 func openFDs(t *testing.T) int {
 	t.Helper()
@@ -239,10 +261,13 @@ func TestSessionOnRealSockets(t *testing.T) {
 		return h, err
 	}
 	// Without the other end up there is no carrier.
+	waitRunning(t, "eth7", false)
 	if h, err := view(); err != nil || len(h.links) != 1 || h.links[0].Running {
 		t.Fatalf("before the cable is in: %+v, %v", h, err)
 	}
 	ip(t, "link set far7 up")
+	waitRunning(t, "eth7", true)
+	waitRunning(t, "far7", true)
 	h, err := view()
 	if err != nil || len(h.links) != 1 || !h.links[0].Running {
 		t.Fatalf("%+v, %v", h, err)
@@ -352,9 +377,9 @@ func TestSessionOnRealSockets(t *testing.T) {
 			t.Fatalf("only %d addresses asked", len(asked))
 		}
 	}
-	time.Sleep(50 * time.Millisecond)
-	if e := tab.snapshot()[nthMAC(8)]; e == nil || !onlyProbed(e.addrs[netip.MustParseAddr("10.20.30.8")]) {
-		t.Errorf("the answer to our probe: %+v", e)
+	waitFor(t, "the answer in the table", func() bool { return tab.snapshot()[nthMAC(8)] != nil })
+	if spots := tab.snapshot()[nthMAC(8)].addrs[netip.MustParseAddr("10.20.30.8")]; spots == nil || !onlyProbed(spots) {
+		t.Errorf("the answer to our probe: %+v", spots)
 	}
 	wantCoverage(t, s.Stop(), partial("eth7", "tagged_ranges"))
 	if after := openFDs(t); after != before {
@@ -383,6 +408,8 @@ func TestDropsAreCounted(t *testing.T) {
 	cable(t)
 	ip(t, "link set eth7 up")
 	ip(t, "link set far7 up")
+	waitRunning(t, "eth7", true)
+	waitRunning(t, "far7", true)
 	var ends [2]link
 	for i, name := range []string{"eth7", "far7"} {
 		ifi, err := net.InterfaceByName(name)

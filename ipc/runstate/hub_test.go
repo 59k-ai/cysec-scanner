@@ -341,10 +341,19 @@ func TestSubscribeFunc(t *testing.T) {
 
 	unblock := make(chan struct{})
 	var blockedCalls atomic.Int64
+	blocked := make(chan struct{}, 64)
 	stopBlocked := h.SubscribeFunc(func(Item) {
 		blockedCalls.Add(1)
+		blocked <- struct{}{}
 		<-unblock
 	})
+	// Its goroutine must be stuck in fn before the events come. If they fill its
+	// queue first, the hub drops it, rightly, without a single call.
+	select {
+	case <-blocked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the fn that blocks was not called")
+	}
 
 	waitFn := func(n int) {
 		t.Helper()

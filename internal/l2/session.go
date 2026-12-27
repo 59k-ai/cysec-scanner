@@ -60,7 +60,10 @@ const (
 	// A socket failed, the interface went down for a time, or the system did not
 	// say which interfaces or neighbours it has.
 	reasonSocket = "socket_error"
-	// The interface had no carrier, or was gone, at some point.
+	// The interface had no carrier, or was gone, at some point. One that came up
+	// just before the start can still count as without, as the system reports the
+	// carrier a moment late. It is used from the next look at the interfaces on,
+	// but the reason stays for the whole session.
 	reasonNoCarrier = "no_carrier"
 	// The session ended before Options.Listen had passed.
 	reasonStoppedEarly = "stopped_early"

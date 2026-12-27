@@ -1163,9 +1163,14 @@ func TestMergeScales(t *testing.T) {
 			measure := func(j, runs int) float64 {
 				best := time.Duration(math.MaxInt64)
 				for range runs {
-					start := time.Now()
-					Merge(tables[i][j], MergeInput{Scope: prefixes("192.168.10.0/24"), Assets: sh.assets})
-					best = min(best, time.Since(start))
+					// Repeated, because the clock of Windows is too coarse for the
+					// few milliseconds of the small table.
+					start, n := time.Now(), 0
+					for n == 0 || time.Since(start) < 100*time.Millisecond {
+						Merge(tables[i][j], MergeInput{Scope: prefixes("192.168.10.0/24"), Assets: sh.assets})
+						n++
+					}
+					best = min(best, time.Since(start)/time.Duration(n))
 				}
 				t.Logf("%d MACs: %v", sizes[j], best)
 				return float64(best)

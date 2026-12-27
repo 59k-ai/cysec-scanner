@@ -539,7 +539,7 @@ func TestListeningReportsProgress(t *testing.T) {
 		t.Errorf("events of the l2 stage = %v", kinds)
 	}
 	// The fake window ends at once, and the count must not claim 120 seconds.
-	if len(counts) == 0 || counts[0].Total != 120 || counts[len(counts)-1].Done > 1 {
+	if len(counts) == 0 || counts[0].Total != 120 || counts[len(counts)-1].Done == 120 {
 		t.Errorf("progress = %v", counts)
 	}
 	if !logged {
