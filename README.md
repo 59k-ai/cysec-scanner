@@ -48,6 +48,17 @@ mDNS and LLDP): broadcast and multicast frames, and also unicast frames of these
 protocols that are addressed to this host. It has no port, does not use
 promiscuous mode, and no frame is stored or logged.
 
+On Windows and macOS L2 discovery is reduced: one ICMPv6 echo request to
+`ff02::1` for each interface that has an IPv4 address, and the neighbour table
+of the system (`GetIpNetTable2`, `ndp -an`). It sends no ARP request and does not
+listen for other traffic; its ICMPv6 socket keeps only the addresses that
+replied. The coverage is reported as `partial` / `platform_limited`. Windows
+needs administrator rights for the echo request; there the socket is a raw one,
+to which the system also hands other ICMPv6 messages, and they are dropped
+unread beyond their type. macOS 27 hides the neighbour table from processes
+without administrator rights, and the coverage is then `unavailable` /
+`no_permission`.
+
 Without administrator rights, two other sources still apply:
 
 - **NetBIOS:** when a host has no cache entry, the engine uses the unit ID from

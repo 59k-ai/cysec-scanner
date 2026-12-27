@@ -10,7 +10,9 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/netip"
+	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -115,11 +117,22 @@ var (
 	errNoPlatform = errors.New("not supported on this system")
 )
 
-// neighbour is an entry of the kernel's IPv6 neighbour table.
+// neighbour is an entry of the kernel's neighbour table.
 type neighbour struct {
 	iface int // index
 	mac   string
 	addr  netip.Addr
+	// stale: it may be old, so it counts only if the address answered our echo.
+	stale bool
+}
+
+// echoLink is the link of the reduced version: it sees no frames. It sends the
+// echo request itself and remembers who answered.
+type echoLink interface {
+	link
+	echo(src netip.Addr) error
+	answered(netip.Addr) bool
+	openError() error // why it can send nothing, or nil
 }
 
 // system is what a session needs from the operating system.
@@ -128,6 +141,9 @@ type system struct {
 	open       func(netutil.Interface) (link, error)
 	neighbours func() ([]neighbour, error)
 	pace       *pacer
+	// reduced: no frames to listen to and no ARP, only the echo request and the
+	// neighbour table (Windows and macOS).
+	reduced bool
 }
 
 // pacer spaces the ARP requests of everyone who shares it.
@@ -158,7 +174,7 @@ func (p *pacer) do(interval time.Duration, send func() bool) (next time.Time, ra
 // hostSystem is the machine we run on. openLink and readNeighbours differ by
 // operating system.
 func hostSystem() system {
-	return system{host: readHost, open: openLink, neighbours: readNeighbours, pace: &processPace}
+	return system{host: readHost, open: openLink, neighbours: readNeighbours, pace: &processPace, reduced: runtime.GOOS != "linux"}
 }
 
 func readHost() (hostView, error) {
@@ -166,6 +182,12 @@ func readHost() (hostView, error) {
 	var err error
 	if h.links, err = netutil.PhysicalInterfaces(); err != nil {
 		return hostView{}, err
+	}
+	if runtime.GOOS == "darwin" {
+		// Apple's direct wireless links reach devices nearby, not this segment.
+		h.links = slices.DeleteFunc(h.links, func(l netutil.Interface) bool {
+			return strings.HasPrefix(l.Name, "awdl") || strings.HasPrefix(l.Name, "llw")
+		})
 	}
 	all, err := net.Interfaces()
 	if err != nil {
@@ -195,6 +217,9 @@ func readHost() (hostView, error) {
 // interface's own IPv4 address, at a limited rate, and one ICMPv6 echo request
 // to ff02::1 for each interface. An interface without an IPv4 address only
 // listens. Interfaces that come up later are not used.
+//
+// On Windows and macOS it does not listen to frames and sends no ARP request:
+// it sends the echo request and reads the neighbour table.
 type Session struct {
 	opt     Options
 	exclude exclusions
@@ -208,6 +233,8 @@ type Session struct {
 	view    atomic.Pointer[hostView] // the last one read; never nil
 
 	noNeighbours atomic.Bool // the neighbour table could not be read
+	tableRead    atomic.Bool // it was read at least once
+	tableDenied  atomic.Bool // for want of rights
 
 	// Only for the probe goroutine, and for Stop once that has ended.
 	asked  map[arpTarget]bool
@@ -342,8 +369,10 @@ func (s *Session) coverage() []Coverage {
 	for _, l := range host.links {
 		_, hasIPv4[l.Name] = ownIPv4(l, netip.Addr{})
 	}
-	for _, target := range s.pending(host) {
-		s.over[target.iface] = true
+	if !s.sys.reduced {
+		for _, target := range s.pending(host) {
+			s.over[target.iface] = true
+		}
 	}
 	var out []Coverage
 	for _, p := range s.ports {
@@ -351,6 +380,8 @@ func (s *Session) coverage() []Coverage {
 		switch {
 		case p.link == nil:
 			c.Level, c.Reason = levelUnavailable, p.reason
+		case s.sys.reduced:
+			c.Level, c.Reason = s.reducedCoverage(p)
 		case p.failed.Load() || s.noNeighbours.Load() || s.noHost:
 			c.Reason = reasonSocket
 		case p.noCarrier:
@@ -377,6 +408,19 @@ func (s *Session) coverage() []Coverage {
 		out = append(out, c)
 	}
 	return out
+}
+
+// reducedCoverage is partial whatever else happened. Without the neighbour
+// table nothing is recorded, also if the echo request went out.
+func (s *Session) reducedCoverage(p *port) (level, reason string) {
+	if s.tableRead.Load() {
+		return levelPartial, reasonPlatform
+	}
+	e, ok := p.link.(echoLink)
+	if s.tableDenied.Load() || ok && errors.Is(e.openError(), fs.ErrPermission) {
+		return levelUnavailable, reasonNoPermission
+	}
+	return levelUnavailable, reasonSocket
 }
 
 // listen puts what arrives at p into the table until the session ends.
@@ -418,16 +462,25 @@ func (s *Session) readNeighbours() {
 	list, err := s.sys.neighbours()
 	if err != nil {
 		s.noNeighbours.Store(true)
+		if errors.Is(err, fs.ErrPermission) {
+			s.tableDenied.Store(true)
+		}
 		return
 	}
+	s.tableRead.Store(true)
 	own := s.view.Load().macs
 	for _, n := range list {
 		for _, p := range s.ports {
-			if p.index == n.iface && p.link != nil && !own[n.mac] {
+			if p.index == n.iface && p.link != nil && !own[n.mac] && (!n.stale || answered(p.link, n.addr)) {
 				s.table.Add(Sighting{Interface: p.name, MAC: n.mac, Source: "neighbour", Addrs: []netip.Addr{n.addr}, Probed: true})
 			}
 		}
 	}
+}
+
+func answered(l link, a netip.Addr) bool {
+	e, ok := l.(echoLink)
+	return ok && e.answered(a)
 }
 
 // probe sends the echo requests and the ARP requests until the session ends.
@@ -455,7 +508,12 @@ func (s *Session) probe() {
 				s.view.Store(&host)
 				s.checkCarrier(host)
 				s.echo(host)
-				queue = s.pending(host)
+				if s.sys.reduced {
+					// Often, as an entry is fresh for seconds only.
+					s.readNeighbours()
+				} else {
+					queue = s.pending(host)
+				}
 			}
 			nextRefresh = time.Now().Add(refreshEvery)
 		}
@@ -536,9 +594,14 @@ func (s *Session) echo(host hostView) {
 		if !ok || !hasIPv4 {
 			continue
 		}
-		frame, err := echoRequest(l.MAC, src, rand.IntN(1<<16))
-		if err == nil {
-			err = p.link.send(frame)
+		var err error
+		if e, ok := p.link.(echoLink); ok {
+			err = e.echo(src)
+		} else {
+			var frame []byte
+			if frame, err = echoRequest(l.MAC, src, rand.IntN(1<<16)); err == nil {
+				err = p.link.send(frame)
+			}
 		}
 		if err != nil {
 			p.failed.Store(true)

@@ -88,10 +88,10 @@ func TestParseNeighbours(t *testing.T) {
 	got, err := parseNeighbours(dump)
 	var want []neighbour
 	for i := 1; i <= 4; i++ {
-		want = append(want, neighbour{2, hostMAC, netip.MustParseAddr(fmt.Sprintf("fe80::%x", i))})
+		want = append(want, neighbour{iface: 2, mac: hostMAC, addr: netip.MustParseAddr(fmt.Sprintf("fe80::%x", i))})
 	}
 	for _, a := range []string{"fe80::19", "fe80::1c", "fe80::1d"} {
-		want = append(want, neighbour{3, hostMAC, netip.MustParseAddr(a)})
+		want = append(want, neighbour{iface: 3, mac: hostMAC, addr: netip.MustParseAddr(a)})
 	}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Errorf("got %v, %v\nwant %v", got, err, want)

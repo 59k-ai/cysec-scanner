@@ -185,6 +185,18 @@ sed 's/&unix\.SockaddrLinklayer{/\&unix.SockaddrInet4{/' "$ROOT/internal/l2/list
 index_tree "$T"
 expect_fail T eng04_scan "$T"
 
+# U: the pinned echo socket, turned into one for any network.
+U=$(copy_tree u)
+sed 's/icmp\.ListenPacket(echoNetwork, "::")/icmp.ListenPacket("udp4", "0.0.0.0")/' "$ROOT/internal/l2/session_other.go" > "$U/internal/l2/session_other.go"
+index_tree "$U"
+expect_fail U eng04_scan "$U"
+
+# V: a second ICMP socket in the same file.
+V=$(copy_tree v)
+printf '\n// _, _ = icmp.ListenPacket(echoNetwork, "::")\n' >> "$V/internal/l2/session_other.go"
+index_tree "$V"
+expect_fail V eng04_scan "$V"
+
 if [ "$FAILED" -ne 0 ]; then
 	echo "IPC_GATES_TEST_FAILED"
 	exit 1
