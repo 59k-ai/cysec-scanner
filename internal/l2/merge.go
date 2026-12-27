@@ -25,12 +25,11 @@ const (
 	evidenceVLAN = "l2_vlan"
 	// evidenceOnly is "true" on an asset that was never swept or port-scanned.
 	evidenceOnly = "l2_only"
-	// evidencePortMACs lists the MACs that stand behind the asset besides its
-	// mac_address: the merged ports of a switch, or the MAC of an asset that was
-	// recorded without one. Sorted, separated by commas; after maxPortMACs comes
-	// "+N" for the N others.
-	evidencePortMACs = "l2_port_macs"
-	maxPortMACs      = 64
+	// evidenceMACs lists the other MACs seen for this device: the merged ports of
+	// a switch, or the MAC of an asset that was recorded without one. Sorted,
+	// separated by commas; after maxListedMACs comes "+N" for the N others.
+	evidenceMACs  = "l2_macs"
+	maxListedMACs = 64
 
 	evidenceVendor = "mac_vendor" // as discovery writes it
 
@@ -79,7 +78,7 @@ type Change struct {
 // A device is a MAC. LLDP and CDP tie port MACs to the MAC of their chassis, but a
 // port with an asset or an address of its own (other than link-local) stays a
 // device. Each MAC that is not left out is in the result or in the input, as
-// mac_address or in the evidence l2_port_macs, so that a device cannot hide by
+// mac_address or in the evidence l2_macs, so that a device cannot hide by
 // what it sends. Left out are our own, group, virtual and randomised MACs, the
 // last only without an asset, and what is excluded.
 //
@@ -97,9 +96,10 @@ type Change struct {
 //   - A MAC that answered for more than 16 addresses is a proxy ARP gateway, and
 //     none of those addresses is recorded.
 //   - An excluded MAC hides its device and the whole chassis it is tied to. An
-//     excluded address hides the MAC it was seen with, and so does an address the
-//     table had no room for while there are excluded prefixes, or a chassis it
-//     had no room for while there are excluded MACs.
+//     excluded address hides the MAC that has it and the ports that name this MAC
+//     as chassis, but an excluded port does not hide its chassis. An address the
+//     table had no room for hides its MAC while there are excluded prefixes, and
+//     so does a chassis it had no room for while there are excluded MACs.
 //
 // The cost grows with the size of the table, whatever the frames say: no step may
 // loop over all MACs for each MAC.
@@ -150,6 +150,7 @@ type draft struct {
 	id, mac string
 	ip      netip.Addr   // in-scope address of a new asset
 	addrs   []netip.Addr // the other addresses
+	key     string       // the MAC of the device; the others in macs are its ports
 	macs    []string     // the MACs it was seen by
 	names   []seenName
 }
@@ -252,17 +253,18 @@ func (m *merger) groupDevices() {
 			}
 		}
 	}
+	byAddress := m.excludedByAddress()
 	for mac, e := range m.macs {
-		m.hidden[mac] = virtual(mac) || own[mac] || excluded[mac] ||
-			slices.ContainsFunc(e.chassis, func(c string) bool { return excluded[c] }) ||
+		m.hidden[mac] = virtual(mac) || own[mac] || excluded[mac] || byAddress[mac] ||
+			slices.ContainsFunc(e.chassis, func(c string) bool { return excluded[c] || byAddress[c] && !own[c] }) ||
 			excludedChassis[mac] || excludedChassis[tied[mac]] ||
-			e.chassisFull && len(excluded) > 0 || m.excluded(e) || m.assetExcluded(mac)
+			e.chassisFull && len(excluded) > 0 || e.truncated && len(m.in.ExcludePrefixes) > 0
 	}
 
 	// The chassis of other ports is a device of its own, whatever it names.
 	merged, named := map[string]string{}, map[string]bool{}
 	for mac, c := range tied {
-		if !m.hidden[mac] && !m.hidden[c] && !m.assetExcluded(c) && len(m.byMAC[mac]) == 0 && !m.macs[mac].addressed() {
+		if !m.hidden[mac] && !m.hidden[c] && len(m.byMAC[mac]) == 0 && !m.macs[mac].addressed() {
 			merged[mac] = c
 			named[c] = true
 		}
@@ -319,33 +321,34 @@ func (e *entry) discardUnproven() {
 	})
 }
 
-// excluded reports whether an address exclusion covers any address e was seen
-// with, or may cover one the table had no room for.
-func (m *merger) excluded(e *entry) bool {
+// excludedByAddress returns the MACs that were seen with an excluded address, or
+// have an asset with one.
+func (m *merger) excludedByAddress() map[string]bool {
+	out := map[string]bool{}
 	if len(m.in.ExcludePrefixes) == 0 {
-		return false
+		return out
 	}
-	if e.truncated {
-		return true
-	}
-	for a := range e.addrs {
-		if scope.Contains(m.in.ExcludePrefixes, a) {
-			return true
+	excluded := func(a netip.Addr) bool { return scope.Contains(m.in.ExcludePrefixes, a) }
+	for mac, e := range m.macs {
+		for a := range e.addrs {
+			if excluded(a) {
+				out[mac] = true
+			}
+		}
+		for a := range e.unconfirmed {
+			if excluded(a) {
+				out[mac] = true
+			}
 		}
 	}
-	for a := range e.unconfirmed {
-		if scope.Contains(m.in.ExcludePrefixes, a) {
-			return true
+	for mac, assets := range m.byMAC {
+		for _, i := range assets {
+			if excluded(assetAddr(m.in.Assets[i])) {
+				out[mac] = true
+			}
 		}
 	}
-	return false
-}
-
-// assetExcluded reports whether an asset with this MAC has an excluded address.
-func (m *merger) assetExcluded(mac string) bool {
-	return slices.ContainsFunc(m.byMAC[mac], func(i int) bool {
-		return scope.Contains(m.in.ExcludePrefixes, assetAddr(m.in.Assets[i]))
-	})
+	return out
 }
 
 // winner returns the MAC that gets a, an address no asset has, or "". A claim
@@ -417,7 +420,7 @@ func (m *merger) settle(key string) {
 
 	alone := len(withMAC)+len(macless) == 0 && len(free) < 2 // at most one asset has this MAC
 	for _, a := range free {
-		d := &draft{id: "mac:" + key, mac: key, ip: a, macs: []string{key}}
+		d := &draft{id: "mac:" + key, mac: key, ip: a, key: key, macs: []string{key}}
 		if len(withMAC) > 0 || m.usedIDs[d.id] {
 			d.id = "ip:" + a.String()
 		}
@@ -455,7 +458,7 @@ func (m *merger) claimant(i int, a netip.Addr) string {
 	case len(here) == 1:
 		mac = here[0]
 	default:
-		before, _ := portMACs(asset)
+		before, _ := otherMACs(asset)
 		for _, c := range here {
 			if slices.Contains(before, c) {
 				mac = c
@@ -483,14 +486,19 @@ func (m *merger) device(key string, macs []string) {
 		m.usedIDs[own.id] = true
 		m.created = append(m.created, own)
 	}
-	own.macs = macs
+	own.key, own.macs = key, macs
 	// A link-local address stays where the device first got it.
-	assets := slices.Concat(m.byMAC[key], m.macless[key])
+	held := map[netip.Addr]bool{}
+	for _, i := range slices.Concat(m.byMAC[key], m.macless[key]) {
+		for a := range m.held[i] {
+			held[a] = true
+		}
+	}
 	for _, mac := range macs {
 		e := m.macs[mac]
 		for a, spots := range e.addrs {
 			if linkLocal6(a) {
-				if !slices.ContainsFunc(assets, func(i int) bool { return m.held[i][a] }) {
+				if !held[a] {
 					own.addrs = append(own.addrs, a)
 				}
 				continue
@@ -624,12 +632,17 @@ func (m *merger) asset(d *draft) Change {
 // dial returns where to connect to an IPv6 device, or why not to. A link-local
 // address comes first, because it cannot leave the link. It is used only when one
 // device alone has it there, or the ports of another would be reported. An address
-// seen only in tagged frames is in a VLAN this machine is not in.
+// seen only in tagged frames is in a VLAN this machine is not in. That of a merged
+// port is used only if the MAC of the device has none.
 func (m *merger) dial(d *draft) (addr, skipReason string) {
 	reason := payload.PortScanReasonForeignRange
 	routed := ""
 	here := map[netip.Addr][]string{} // the interfaces it was seen on untagged
-	for _, mac := range d.macs {
+	macs := d.macs
+	if e := m.macs[d.key]; e != nil && len(e.addrs) > 0 {
+		macs = []string{d.key}
+	}
+	for _, mac := range macs {
 		for a, spots := range m.macs[mac].addrs {
 			for _, sp := range spots {
 				if a.Is6() && !sp.tagged && sp.iface != "" {
@@ -665,11 +678,16 @@ func (m *merger) dial(d *draft) (addr, skipReason string) {
 	return "", reason
 }
 
-// sortAddrs puts the best address for ip_address first: IPv4, then global or
-// unique-local IPv6, then link-local. Within a family a self-assigned IPv4 address
+// sortAddrs puts the best address for ip_address first: those of the device's own
+// MAC before those of merged ports, then IPv4, global or unique-local IPv6, and
+// link-local. Within a family a self-assigned IPv4 address
 // comes last, a claimed address before one that only answered our probe, and a
 // private IPv4 address before a public one. The rest is by value.
 func (m *merger) sortAddrs(d *draft) {
+	var own map[netip.Addr][]spot
+	if e := m.macs[d.key]; e != nil {
+		own = e.addrs
+	}
 	claimed := map[netip.Addr]bool{}
 	for _, mac := range d.macs {
 		for a, spots := range m.macs[mac].addrs {
@@ -680,7 +698,7 @@ func (m *merger) sortAddrs(d *draft) {
 	}
 	rank := func(a netip.Addr) int {
 		n := 0
-		for _, worse := range []bool{a.Is6(), a.IsLinkLocalUnicast(), !claimed[a], a.Is4() && !scope.IsPrivate(a)} {
+		for _, worse := range []bool{own[a] == nil, a.Is6(), a.IsLinkLocalUnicast(), !claimed[a], a.Is4() && !scope.IsPrivate(a)} {
 			n *= 2
 			if worse {
 				n++
@@ -730,23 +748,23 @@ func (m *merger) evidence(d *draft, a payload.AssetItem) map[string]string {
 			ev[evidenceVLAN] = strconv.Itoa(id)
 		}
 	}
-	if list := portList(d.macs, a); list != "" {
-		ev[evidencePortMACs] = list
+	if list := macList(d.macs, a); list != "" {
+		ev[evidenceMACs] = list
 	}
 	return ev
 }
 
-// portList returns the value of l2_port_macs: macs and those a already lists,
+// macList returns the value of l2_macs: macs and those a already lists,
 // without the MAC of a itself.
-func portList(macs []string, a payload.AssetItem) string {
-	before, total := portMACs(a)
+func macList(macs []string, a payload.AssetItem) string {
+	before, total := otherMACs(a)
 	all := slices.Concat(before, macs)
 	slices.Sort(all)
 	self := assetMAC(a)
 	all = slices.DeleteFunc(slices.Compact(all), func(mac string) bool { return mac == self })
 	total = max(total, len(all))
-	if len(all) > maxPortMACs {
-		all = all[:maxPortMACs]
+	if len(all) > maxListedMACs {
+		all = all[:maxListedMACs]
 	}
 	if total > len(all) {
 		all = append(all, "+"+strconv.Itoa(total-len(all)))
@@ -754,10 +772,10 @@ func portList(macs []string, a payload.AssetItem) string {
 	return strings.Join(all, ",")
 }
 
-// portMACs reads l2_port_macs of a: the MACs it lists, and how many there are
+// otherMACs reads l2_macs of a: the MACs it lists, and how many there are
 // with those it only counts.
-func portMACs(a payload.AssetItem) (macs []string, total int) {
-	list := evidenceOf(a, evidencePortMACs)
+func otherMACs(a payload.AssetItem) (macs []string, total int) {
+	list := evidenceOf(a, evidenceMACs)
 	if list == "" {
 		return nil, 0
 	}
