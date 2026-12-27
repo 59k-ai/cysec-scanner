@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -84,14 +85,19 @@ func TestWindowsNeighbourTable(t *testing.T) {
 			t.Errorf("entry not in Get-NetNeighbor: %s", key)
 		}
 	}
+	routes := powershell(t, "Get-NetRoute | Where-Object DestinationPrefix -eq '0.0.0.0/0' | Select-Object ifIndex,NextHop")
+	// The CI runner has a gateway, so there a check that did not run is a failure.
+	missed := t.Logf
+	if os.Getenv("GITHUB_ACTIONS") == "true" && len(routes) > 0 {
+		missed = t.Errorf
+	}
 	switch {
 	case usable == 0:
-		t.Log("not checked: this machine has no neighbour that could be listed")
+		missed("not checked: this machine has no neighbour that could be listed")
 	case len(first) == 0:
 		t.Errorf("no entry, though Get-NetNeighbor shows %d", usable)
 	}
 
-	routes := powershell(t, "Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object ifIndex,NextHop")
 	checked := false
 	for _, r := range routes {
 		prefix := r[0] + " " + r[1] + " "
@@ -105,7 +111,7 @@ func TestWindowsNeighbourTable(t *testing.T) {
 		}
 	}
 	if !checked {
-		t.Log("not checked: no default gateway with a learnt neighbour entry")
+		missed("not checked: no default gateway with a learnt neighbour entry")
 	}
 }
 

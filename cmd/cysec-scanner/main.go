@@ -32,6 +32,9 @@
 //     private ranges is refused with exit 2 and no payload. Using the override
 //     is logged to stderr with the authorised scope; the payload does not
 //     carry the scope record yet.
+//   - --l2 turns on L2 discovery (scanner.L2Config); --l2-listen, --l2-range and
+//     --exclude-mac set it up and are refused without it. What it could see of
+//     each interface is logged to stderr.
 //
 // stdout therefore carries NDJSON only in scan mode and exactly one JSON
 // document in --describe mode.
@@ -179,11 +182,11 @@ func logScopeRefused(logger *slog.Logger, err error, autoDetected bool) {
 		"hint", "scope must be private (RFC 1918, RFC 6598, link-local, loopback, IPv6 ULA); pass --allow-public-scope only for address space you are authorised to scan")
 }
 
-// cidrList is a repeatable --cidr flag accumulator.
-type cidrList []string
+// stringList is the value of a flag that can be repeated.
+type stringList []string
 
-func (c *cidrList) String() string { return strings.Join(*c, ",") }
-func (c *cidrList) Set(v string) error {
+func (c *stringList) String() string { return strings.Join(*c, ",") }
+func (c *stringList) Set(v string) error {
 	*c = append(*c, v)
 	return nil
 }
@@ -197,7 +200,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("cysec-scanner", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	payloadOut := fs.String("payload-out", "", "path to write the v8 payload JSON (required in scan mode)")
-	var cidrs cidrList
+	var cidrs stringList
 	fs.Var(&cidrs, "cidr", "scope CIDR to scan (repeatable); empty means auto-detect the local subnet")
 	timing := fs.String("timing", "polite", "scan timing tier: polite (default)")
 	ports := fs.String("ports", "", "comma-separated ports/ranges to scan, e.g. \"22,80,443,8000-8010\"; empty uses the curated default set")
@@ -207,6 +210,12 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	describe := fs.Bool("describe", false, "print one JSON document describing the engine and exit")
 	showVersion := fs.Bool("version", false, "print the engine version and exit")
 	allowPublicScope := fs.Bool("allow-public-scope", false, "authorise scanning non-private address space (anything outside RFC 1918, 100.64/10, link-local, loopback, IPv6 ULA); refused by default, and use is logged with the authorised scope")
+	l2 := fs.Bool("l2", false, "also inventory devices seen on the local network segments that are outside the scope: other address ranges, IPv6 hosts, devices without an address. "+
+		"Opt-in, off by default. On Linux it needs root or CAP_NET_RAW and sends at most 10 ARP requests per second; Windows and macOS have a reduced version. The scan takes at least 120 seconds")
+	l2Listen := fs.Duration("l2-listen", 0, "with --l2: how long to listen before the port scan, e.g. 5m; at least 120 seconds, which is also the default")
+	var l2Ranges, excludeMACs stringList
+	fs.Var(&l2Ranges, "l2-range", "with --l2: private IPv4 range, /20 or smaller, to send ARP requests to besides those seen on the wire (repeatable)")
+	fs.Var(&excludeMACs, "exclude-mac", "with --l2: MAC address of a device that must be neither port-scanned nor recorded (repeatable); the sweep still reaches its address if that is in the scope")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -244,6 +253,21 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 2
 		}
 		resolvedPorts = parsed
+	}
+	var l2Config *scanner.L2Config
+	if *l2 {
+		l2Config = &scanner.L2Config{Listen: *l2Listen, ExtraRanges: l2Ranges, ExcludeMACs: excludeMACs}
+	} else {
+		unused := ""
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "l2-listen" || f.Name == "l2-range" || f.Name == "exclude-mac" {
+				unused = "--" + f.Name
+			}
+		})
+		if unused != "" {
+			logger.Error("flag has no effect without --l2", "flag", unused)
+			return 2
+		}
 	}
 	if *payloadOut == "" {
 		logger.Error("missing required flag", "flag", "--payload-out")
@@ -320,10 +344,20 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		DetailedEvents: *events == "detailed",
 		// The library re-checks the scope inside Run (defence in depth).
 		AllowPublicScope: *allowPublicScope,
+		L2:               l2Config,
 	}
 
 	pl, runErr := runScan(ctx, cfg, sink)
+	if pl.ScanScope != nil {
+		for _, c := range pl.ScanScope.L2 {
+			logger.Info("L2 discovery", "interface", c.Interface, "coverage", c.Level, "reason", c.Reason, "randomised_macs", c.RandomisedMACs)
+		}
+	}
 	if runErr != nil {
+		if errors.Is(runErr, scanner.ErrL2Config) {
+			logger.Error("invalid L2 discovery setting", "err", runErr)
+			return 2
+		}
 		if errors.Is(runErr, scanner.ErrScopeNotPrivate) {
 			// Auto-detect changed between the pre-check and Run.
 			logScopeRefused(logger, runErr, len(cidrs) == 0)

@@ -214,6 +214,8 @@ func readHost() (hostView, error) {
 	for _, i := range all {
 		h.macs[i.HardwareAddr.String()] = true
 	}
+	// Without the VLANs a device seen in two ways just gets no l2_vlan.
+	h.vlans, _ = readVLANs()
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
 		return hostView{}, err
@@ -389,6 +391,9 @@ func (s *Session) Stop() []Coverage {
 	return append([]Coverage(nil), s.result...)
 }
 
+// OwnMACs returns the MACs of this machine's interfaces, for Merge.
+func (s *Session) OwnMACs() map[string]bool { return s.view.Load().macs }
+
 func (s *Session) coverage() []Coverage {
 	hasIPv4 := map[string]bool{}
 	host := *s.view.Load()
@@ -460,7 +465,7 @@ func (s *Session) listen(p *port) {
 		n, vlan, err := p.link.read(buf)
 		switch {
 		case err == nil:
-			s.observe(p.name, buf[:n], vlan)
+			s.observe(p, buf[:n], vlan)
 		case s.ctx.Err() != nil: // the socket was closed
 			return
 		case errors.Is(err, errLinkDown):
@@ -473,15 +478,17 @@ func (s *Session) listen(p *port) {
 	}
 }
 
-func (s *Session) observe(iface string, frame []byte, vlan int) {
-	own := s.view.Load().macs
-	seen, ok := Parse(iface, frame)
+func (s *Session) observe(p *port, frame []byte, vlan int) {
+	host := s.view.Load()
+	own := host.macs
+	seen, ok := Parse(p.name, frame)
 	if !ok || own[seen.MAC] {
 		return
 	}
 	if vlan != 0 { // the system takes out the outer tag, which names the VLAN
 		seen.VLAN = vlan
 	}
+	seen.LinkVLAN = host.vlans[p.index]
 	seen.Probed = isAnswer(frame, own)
 	s.table.Add(seen)
 }
@@ -498,11 +505,12 @@ func (s *Session) readNeighbours() {
 		return
 	}
 	s.tableRead.Store(true)
-	own := s.view.Load().macs
+	host := s.view.Load()
+	own := host.macs
 	for _, n := range list {
 		for _, p := range s.ports {
 			if p.index == n.iface && p.link != nil && !own[n.mac] && (!n.stale || answered(p.link, n.addr)) {
-				s.table.Add(Sighting{Interface: p.name, MAC: n.mac, Source: "neighbour", Addrs: []netip.Addr{n.addr}, Probed: true})
+				s.table.Add(Sighting{Interface: p.name, MAC: n.mac, LinkVLAN: host.vlans[p.index], Source: "neighbour", Addrs: []netip.Addr{n.addr}, Probed: true})
 			}
 		}
 	}

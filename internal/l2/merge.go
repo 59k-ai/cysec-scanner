@@ -21,7 +21,8 @@ const (
 	// evidenceSource lists the protocols a device was seen by, sorted and
 	// separated by commas.
 	evidenceSource = "l2_source"
-	// evidenceVLAN is the VLAN ID, when every frame of the device carried it.
+	// evidenceVLAN is the VLAN ID, when every frame of the device carried it or
+	// came in on an interface of this machine for that VLAN.
 	evidenceVLAN = "l2_vlan"
 	// evidenceOnly is "true" on an asset that was never swept or port-scanned.
 	evidenceOnly = "l2_only"

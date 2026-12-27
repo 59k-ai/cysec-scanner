@@ -220,3 +220,28 @@ func TestUpdateAssetBannersError(t *testing.T) {
 		t.Error("banner stored for a missing asset")
 	}
 }
+
+// TestExclude: an excluded asset leaves no record and no event, whenever it
+// turns out to be one.
+func TestExclude(t *testing.T) {
+	st := New("full", "test")
+	var events []string
+	st.SetObserver(&Observer{OnAsset: func(a payload.AssetItem) { events = append(events, a.ExternalID) }})
+	st.SetExclude(func(a payload.AssetItem) bool { return a.MACAddress != nil })
+	mac := "00:11:22:00:00:0a"
+	st.AddAsset(payload.AssetItem{ExternalID: "a", MACAddress: &mac})
+	if st.AddAssetIfNew(payload.AssetItem{ExternalID: "b", MACAddress: &mac}) {
+		t.Error("AddAssetIfNew recorded an excluded asset")
+	}
+	st.AddAsset(payload.AssetItem{ExternalID: "c"})
+	st.AddAsset(payload.AssetItem{ExternalID: "d"})
+	st.AddAsset(payload.AssetItem{ExternalID: "e"})
+	st.UpdateAsset("c", func(a *payload.AssetItem) { a.MACAddress = &mac })
+	st.RemoveAssets([]string{"d", "unknown"})
+	if as := st.Assets(); len(as) != 1 || as[0].ExternalID != "e" {
+		t.Errorf("assets = %v", as)
+	}
+	if len(events) != 3 {
+		t.Errorf("events = %v, want c, d, e as they were added", events)
+	}
+}

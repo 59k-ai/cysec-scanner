@@ -48,13 +48,8 @@ func parseNeighbours(dump []byte) ([]neighbour, error) {
 		}
 		recent := false
 		n := neighbour{iface: int(int32(binary.NativeEndian.Uint32(b[4:])))}
-		for b = b[unix.SizeofNdMsg:]; len(b) >= unix.SizeofRtAttr; {
-			size := int(binary.NativeEndian.Uint16(b))
-			if size < unix.SizeofRtAttr || size > len(b) {
-				break
-			}
-			v := b[unix.SizeofRtAttr:size]
-			switch binary.NativeEndian.Uint16(b[2:]) {
+		eachAttr(b[unix.SizeofNdMsg:], func(kind uint16, v []byte) {
+			switch kind {
 			case unix.NDA_DST:
 				if len(v) == 16 {
 					n.addr = netip.AddrFrom16([16]byte(v))
@@ -71,8 +66,7 @@ func parseNeighbours(dump []byte) ([]neighbour, error) {
 					recent = time.Duration(age)*(10*time.Millisecond) <= maxNeighbourAge
 				}
 			}
-			b = b[min(len(b), (size+unix.RTA_ALIGNTO-1)&^(unix.RTA_ALIGNTO-1)):]
-		}
+		})
 		if recent && n.mac != "" && n.addr.IsValid() {
 			out = append(out, n)
 		}

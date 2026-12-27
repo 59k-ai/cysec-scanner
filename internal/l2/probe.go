@@ -41,6 +41,7 @@ type hostView struct {
 	links []netutil.Interface // the physical interfaces
 	macs  map[string]bool     // of all interfaces
 	addrs map[netip.Addr]bool // of all interfaces
+	vlans map[int]int         // VLAN ID by index, for the VLAN interfaces
 }
 
 // arpPlan is what one look at the table says about ARP. The maps are by

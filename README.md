@@ -48,17 +48,6 @@ mDNS and LLDP): broadcast and multicast frames, and also unicast frames of these
 protocols that are addressed to this host. It has no port, does not use
 promiscuous mode, and no frame is stored or logged.
 
-On Windows and macOS L2 discovery is reduced: one ICMPv6 echo request to
-`ff02::1` for each interface that has an IPv4 address, and the neighbour table
-of the system (`GetIpNetTable2`, `ndp -an`). It sends no ARP request and does not
-listen for other traffic; its ICMPv6 socket keeps only the addresses that
-replied. The coverage is reported as `partial` / `platform_limited`. Windows
-needs administrator rights for the echo request; there the socket is a raw one,
-to which the system also hands other ICMPv6 messages, and they are dropped
-unread beyond their type. macOS 27 hides the neighbour table from processes
-without administrator rights, and the coverage is then `unavailable` /
-`no_permission`.
-
 Without administrator rights, two other sources still apply:
 
 - **NetBIOS:** when a host has no cache entry, the engine uses the unit ID from
@@ -74,6 +63,47 @@ Without administrator rights, two other sources still apply:
   (untested). Hosts whose MAC is
 randomized ("private Wi-Fi address", locally administered) have a MAC but no
 vendor, because such addresses are not registered with the IEEE.
+
+## L2 discovery (opt-in)
+
+`--l2` (`scanner.Config.L2`) also inventories devices on the local network
+segments that the scope does not cover: hosts in other address ranges, IPv6
+hosts, and devices without an address.
+
+```bash
+sudo cysec-scanner --cidr 192.168.1.0/24 --l2 --payload-out scan.json
+```
+
+- On Linux it needs root or `CAP_NET_RAW`. Without it the scan runs as usual and
+  the coverage says `unavailable` / `no_permission`.
+- It listens for at least 120 seconds before the port scan (`--l2-listen`), and
+  goes on until the end of the run. `--events=detailed` shows the time as the
+  stage `l2`.
+- It sends at most 10 ARP requests per second, over all interfaces, to the
+  private ranges it sees and to those of `--l2-range`. The limit is only for
+  these requests, not for the ordinary sweep. A range seen only in frames with a
+  VLAN tag is not asked for. It also sends one ICMPv6 echo request to `ff02::1`
+  on each interface, unless something is excluded.
+- A host in another IPv4 range is recorded but never port-scanned, because its
+  address may lead to another machine through the router. IPv6 hosts on the link
+  are port-scanned. The evidence has `port_scan_reason` where a port scan is
+  missing, and `l2_only` where the host was never swept or port-scanned.
+- `--exclude-mac` keeps a device out of the port scan and out of the results. It
+  does not narrow the sweep; to keep an address from being swept, leave it out of
+  `--cidr`.
+- The coverage of each interface is logged to stderr. Library consumers find it
+  in `payload.Payload.ScanScope.L2`.
+
+On Windows and macOS L2 discovery is reduced: one ICMPv6 echo request to
+`ff02::1` for each interface that has an IPv4 address, and the neighbour table
+of the system (`GetIpNetTable2`, `ndp -an`). It sends no ARP request and does not
+listen for other traffic; its ICMPv6 socket keeps only the addresses that
+replied. The coverage is reported as `partial` / `platform_limited`. Windows
+needs administrator rights for the echo request; there the socket is a raw one,
+to which the system also hands other ICMPv6 messages, and they are dropped
+unread beyond their type. macOS 27 hides the neighbour table from processes
+without administrator rights, and the coverage is then `unavailable` /
+`no_permission`.
 
 ## Scan scope
 
@@ -102,7 +132,7 @@ one of them, so 10.0.0.0/7 is refused.
   `scan_metadata.scope_override_used`.
 - `authorised_scope` records what the guard authorised, not what was swept.
   Discovery probes IPv4 only, so an IPv6 entry such as fe80::/10 or fc00::/7
-  can be authorised and recorded but is never probed. Do not read the record
+  can be authorised and recorded without being swept. Do not read the record
   as swept coverage.
 - The scope is resolved once. Without `--cidr`, discovery sweeps the
   auto-detected prefixes the guard checked; an interface that comes up after
@@ -113,7 +143,8 @@ one of them, so 10.0.0.0/7 is refused.
   `AutoDetectFallback` on `scanner.ScopeDecision` and `payload.ScanScope`.
 - Library consumers can replace built-in stages (`scanner.Config.Replace`), add
   assets (`ScanContext.AddAsset`) and hand over open ports another tool found
-  (`ScanContext.RecordOpenPorts`). The scope check runs first in every case,
+  (`ScanContext.RecordOpenPorts`); `ScanContext.PortTarget` says where a port
+  stage may connect for an asset. The scope check runs first in every case,
   and the built-in port stage checks each address again before it connects. An
   asset it leaves out carries `port_scan: not_scanned` and a `port_scan_reason`
   in its classification evidence. If the port scan is interrupted, assets it did

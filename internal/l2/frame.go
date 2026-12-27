@@ -17,11 +17,14 @@ import (
 // Sighting is one observation of a device on an interface.
 type Sighting struct {
 	Interface string
-	MAC       string       // canonical lower-case colon form
-	VLAN      int          // 0 = untagged
-	Source    string       // arp dhcp ndp mld mdns llmnr netbios ssdp lldp cdp stp icmpv6 neighbour
-	Addrs     []netip.Addr // only addresses the sender claims as its own
-	Hostname  string
+	MAC       string // canonical lower-case colon form
+	VLAN      int    // 0 = untagged
+	// LinkVLAN is the VLAN that Interface itself stands for, if it is a VLAN
+	// interface. Its frames have no tag, and what they show is on our link.
+	LinkVLAN int
+	Source   string       // arp dhcp ndp mld mdns llmnr netbios ssdp lldp cdp stp icmpv6 neighbour
+	Addrs    []netip.Addr // only addresses the sender claims as its own
+	Hostname string
 	// ChassisID (LLDP/CDP only) is "mac:<mac>" for a unicast MAC, otherwise
 	// "lldp:<subtype>:<value>" or "cdp:device:<value>", the value hex-encoded
 	// when it is not printable UTF-8. Only the "mac:" form identifies a device

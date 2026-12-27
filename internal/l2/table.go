@@ -46,7 +46,8 @@ type Table struct {
 type entry struct {
 	ifaces  []string
 	sources []string
-	// vlan is the one VLAN of all frames; vlanMixed means they differ.
+	// vlan is the one VLAN of all frames, whether they had its tag or came in on
+	// an interface for it; vlanMixed means they differ.
 	vlan      int
 	vlanMixed bool
 	// chassis holds every MAC from a "mac:" chassis ID; chassisFull means there
@@ -99,17 +100,18 @@ func (t *Table) Add(s Sighting) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	e := t.macs[mac]
+	vlan := cmp.Or(s.LinkVLAN, s.VLAN)
 	if e == nil {
 		if len(t.macs) >= maxMACs {
 			t.dropped[s.Interface] = true
 			return
 		}
-		e = &entry{vlan: s.VLAN}
+		e = &entry{vlan: vlan}
 		t.macs[mac] = e
 	}
 	e.ifaces = insert(e.ifaces, s.Interface)
 	e.sources = insert(e.sources, s.Source)
-	e.vlanMixed = e.vlanMixed || e.vlan != s.VLAN
+	e.vlanMixed = e.vlanMixed || e.vlan != vlan
 	if id, isMAC := strings.CutPrefix(s.ChassisID, "mac:"); isMAC {
 		if id, ok := canonicalMAC(id); ok {
 			if c := insert(e.chassis, id); len(c) <= maxChassis {

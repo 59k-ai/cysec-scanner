@@ -18,11 +18,13 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/59k-ai/cysec-scanner/internal/capabilities"
 	"github.com/59k-ai/cysec-scanner/internal/fingerprint"
+	"github.com/59k-ai/cysec-scanner/internal/l2"
 	"github.com/59k-ai/cysec-scanner/internal/netutil"
 	"github.com/59k-ai/cysec-scanner/internal/portscan"
 	"github.com/59k-ai/cysec-scanner/internal/scanstate"
@@ -74,6 +76,11 @@ type Config struct {
 	// in one detailed-mode warn log event. This is a scope authorisation flag,
 	// not a credential: Config still carries no auth field (D-05).
 	AllowPublicScope bool
+	// L2 turns on L2 discovery (see L2Config); nil means off. It adds a stage
+	// "l2" after the discovery stage, also after a replaced one, and records late
+	// arrivals once the last stage is done. An invalid value makes Run return an
+	// error that matches ErrL2Config before anything is sent.
+	L2 *L2Config
 }
 
 // DefaultStages returns the three non-proprietary built-in stages (discovery,
@@ -102,8 +109,7 @@ func DefaultStages() []Stage {
 	}
 }
 
-// portStage is the position of the port stage among the default stages.
-const portStage = 1
+const portStageName = "port"
 
 // namedStage pairs a stage body with the agent name used for its progress event.
 type namedStage struct {
@@ -150,6 +156,12 @@ func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, e
 	if err != nil {
 		return payload.Payload{}, err
 	}
+	var l2Options l2.Options
+	if cfg.L2 != nil {
+		if l2Options, err = cfg.L2.options(); err != nil {
+			return payload.Payload{}, err
+		}
+	}
 	// Discovery sweeps exactly what the guard approved. An explicit scope is
 	// passed through as given (the guard checked those very tokens); an
 	// auto-detected scope is the decision's resolved prefixes, so discovery
@@ -178,7 +190,7 @@ func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, e
 		{"discovery", func(ctx context.Context) error {
 			return discoveryRun(ctx, st, caps, scope)
 		}},
-		{"port", func(ctx context.Context) error {
+		{portStageName, func(ctx context.Context) error {
 			return portRun(ctx, st, caps, portscan.Options{Tier: portscan.ResolveTier(cfg.Timing), Ports: ports, InScope: sc.inScope})
 		}},
 		{"fingerprint", func(ctx context.Context) error {
@@ -201,6 +213,11 @@ func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, e
 	}
 
 	em := newEventEmitter(sink, cfg.DetailedEvents)
+	var wire *l2Run // nil when L2 discovery is off
+	if cfg.L2 != nil {
+		wire = newL2Run(l2Options, st, sc.approved, em)
+		stages = slices.Insert(stages, 1, namedStage{l2StageName, wire.listen})
+	}
 	if cfg.DetailedEvents {
 		names := make([]string, len(stages))
 		for i, ns := range stages {
@@ -220,18 +237,26 @@ func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, e
 				em.log("warn", fmt.Sprintf("scope entry %q ignored: not an IPv4 network", tok))
 			}
 		}
-		st.SetObserver(observerFor(em))
+		obs := observerFor(em)
+		if wire != nil {
+			obs = wire.observer(obs)
+		}
+		st.SetObserver(obs)
 	}
 
 	em.lifecycle(progress.PhaseStart, nil, 0)
 	var runErr error
 	portStarted := false
-	for i, ns := range stages {
+	if wire != nil && ctx.Err() == nil {
+		wire.start(ctx)
+		defer wire.stop() // also after an error or a panic
+	}
+	for _, ns := range stages {
 		if err := ctx.Err(); err != nil {
 			runErr = err
 			break
 		}
-		portStarted = portStarted || i == portStage
+		portStarted = portStarted || ns.name == portStageName
 		name := ns.name
 		em.lifecycle(progress.AgentStart, &name, 0)
 		if err := ns.run(ctx); err != nil {
@@ -242,12 +267,23 @@ func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, e
 			break
 		}
 		if cfg.DetailedEvents {
-			em.lifecycle(progress.AgentDone, &name, len(st.Assets()))
+			count := len(st.Assets())
+			if wire != nil {
+				count = wire.assets()
+			}
+			em.lifecycle(progress.AgentDone, &name, count)
 		}
+	}
+	var coverage []payload.L2Coverage
+	if wire != nil && (runErr == nil || isCancel(runErr)) {
+		coverage = wire.finish(portStarted)
 	}
 	if isCancel(runErr) && !portStarted {
 		// The partial payload lists hosts nobody scanned; say so on each of them.
 		portscan.MarkUnreached(st)
+	}
+	if wire != nil {
+		wire.markUnscanned()
 	}
 	em.lifecycle(progress.PhaseDone, nil, 0)
 	if cfg.DetailedEvents {
@@ -269,7 +305,7 @@ func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, e
 			st.SetScanStatus(payload.ScanStatusCancelled)
 			pl := st.Payload()
 			pl.Normalize()
-			pl.ScanScope = scanScopeOf(decision)
+			pl.ScanScope = scanScopeOf(decision, coverage)
 			return pl, runErr
 		}
 		return payload.Payload{}, runErr
@@ -277,17 +313,18 @@ func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, e
 
 	pl := st.Payload()
 	pl.Normalize()
-	pl.ScanScope = scanScopeOf(decision)
+	pl.ScanScope = scanScopeOf(decision, coverage)
 	return pl, nil
 }
 
 // scanScopeOf copies the accepted scope decision onto the payload's in-process
 // record (never marshalled into v8 output).
-func scanScopeOf(d ScopeDecision) *payload.ScanScope {
+func scanScopeOf(d ScopeDecision, coverage []payload.L2Coverage) *payload.ScanScope {
 	return &payload.ScanScope{
 		AuthorisedScope:    append([]string{}, d.Authorised...),
 		ScopeOverrideUsed:  d.OverrideUsed,
 		AutoDetectFallback: d.AutoDetectFallback,
+		L2:                 coverage,
 	}
 }
 
