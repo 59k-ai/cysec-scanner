@@ -39,12 +39,12 @@ const (
 
 // MergeInput is what Merge knows besides the table.
 type MergeInput struct {
-	Scope           []netip.Prefix // guard-approved
-	Assets          []payload.AssetItem
-	OwnMACs         map[string]bool // this machine's own interfaces
+	Scope           []netip.Prefix      // guard-approved
+	Assets          []payload.AssetItem // in the order they were recorded
+	OwnMACs         map[string]bool     // this machine's own interfaces
 	ExcludeMACs     map[string]bool
 	ExcludePrefixes []netip.Prefix
-	Late            bool // final merge, after the port stage: new assets get the reason seen_late
+	Late            bool // final merge, after the port stage: a new asset it would have scanned gets the reason seen_late
 }
 
 // Change is one new asset, or an addition to an existing one.
@@ -65,24 +65,34 @@ type Change struct {
 
 // Merge turns the sightings into asset changes, ordered by external_id. It
 // reads its input and changes nothing, and equal input gives an equal result.
+// Merging the same table again after its changes were applied gives none.
 //
 // A device is a MAC, or the switch that LLDP or CDP ties several port MACs to.
 // Each in-scope IPv4 address is an asset of its own, as the sweep has it. All
 // other addresses become aliases of the asset with that MAC, or of one new
-// asset. An existing asset never changes its external_id or address.
+// asset. An in-scope address seen only in tagged frames is one of those others:
+// it is in a VLAN this machine is not in. An existing asset never changes its
+// external_id or address.
 //
 // Two devices are preferred to one wrong merge, and a missing value to a wrong
 // one:
-//   - An address belongs to one MAC. One claimed unprompted wins over one that
-//     only answered our probe; among several claims the lowest MAC has it, and
-//     among several answers nobody.
+//   - An address belongs to one asset, the first to have it as its address or
+//     alias. IPv6 link-local addresses are exempt: they repeat on every link.
+//   - A free address goes to one MAC (see winner).
 //   - A MAC that answered for more than 16 addresses is a proxy ARP gateway, and
 //     none of those addresses is recorded.
 //   - An excluded MAC or address hides the whole device, and so does an address
-//     the table had no room for while there are excluded prefixes.
+//     the table had no room for while there are excluded prefixes. A port is
+//     hidden by any chassis it names, and by naming more than the table keeps.
 func Merge(t *Table, in MergeInput) []Change {
 	m := newMerger(t.snapshot(), in)
-	for _, key := range slices.Sorted(maps.Keys(m.devices)) {
+	keys := slices.DeleteFunc(slices.Sorted(maps.Keys(m.devices)), func(key string) bool { return m.hidden[key] })
+	for _, key := range keys {
+		m.settle(key, m.devices[key])
+	}
+	// Who may have the other addresses depends on which MACs have an asset now.
+	m.settled = true
+	for _, key := range keys {
 		m.device(key, m.devices[key])
 	}
 	return m.changes()
@@ -92,19 +102,26 @@ type merger struct {
 	in      MergeInput
 	macs    map[string]*entry
 	devices map[string][]string // device MAC -> the MACs seen for it, sorted
+	keyOf   map[string]string   // the reverse
+	hidden  map[string]bool     // device MACs left out: virtual, our own, excluded
 
-	byMAC   map[string]int     // MAC -> index of the asset that has it
-	byIP    map[netip.Addr]int // primary address -> index of the asset
+	byMAC   map[string][]int      // MAC -> the assets that have it, the best first
+	byAddr  map[netip.Addr]int    // address or alias -> the asset that has it
+	held    []map[netip.Addr]bool // the same by asset, with link-local ones
 	claims  map[netip.Addr]*claimants
 	links   map[string]int // zoned link-local address -> number of MACs with it
 	usedIDs map[string]bool
 
-	updates map[int]*draft // by asset index
+	settled bool
+	own     map[string]*draft // MAC -> the asset its other addresses go to
+	macless map[string][]int  // device MAC -> its assets that were recorded without a MAC
+	updates map[int]*draft    // by asset index
 	created []*draft
 }
 
-// claimants lists the MACs behind an address, sorted.
-type claimants struct{ unprompted, answered []string }
+// claimants lists the MACs behind an address, sorted: those that claimed it here,
+// those that claimed it in another VLAN only, and those that answered our probe.
+type claimants struct{ here, elsewhere, answered []string }
 
 // draft collects what goes into one change.
 type draft struct {
@@ -117,35 +134,12 @@ type draft struct {
 
 func newMerger(macs map[string]*entry, in MergeInput) *merger {
 	m := &merger{
-		in: in, macs: macs, devices: map[string][]string{},
-		byMAC: map[string]int{}, byIP: map[netip.Addr]int{},
+		in: in, macs: macs, devices: map[string][]string{}, keyOf: map[string]string{}, hidden: map[string]bool{},
+		byMAC: map[string][]int{}, byAddr: map[netip.Addr]int{}, held: make([]map[netip.Addr]bool, len(in.Assets)),
 		claims: map[netip.Addr]*claimants{}, links: map[string]int{},
-		usedIDs: map[string]bool{}, updates: map[int]*draft{},
+		usedIDs: map[string]bool{}, own: map[string]*draft{}, macless: map[string][]int{}, updates: map[int]*draft{},
 	}
-
-	// Several assets can share a MAC. The one keyed on it comes first, then the
-	// lowest external_id.
-	order := make([]int, len(in.Assets))
-	for i := range order {
-		order[i] = i
-	}
-	slices.SortStableFunc(order, func(a, b int) int {
-		return cmp.Compare(in.Assets[a].ExternalID, in.Assets[b].ExternalID)
-	})
-	for _, i := range order {
-		a := in.Assets[i]
-		m.usedIDs[a.ExternalID] = true
-		if mac := assetMAC(a); mac != "" {
-			if _, taken := m.byMAC[mac]; !taken || a.ExternalID == "mac:"+mac {
-				m.byMAC[mac] = i
-			}
-		}
-		if ip := assetAddr(a); ip.IsValid() && !linkLocal6(ip) {
-			if _, taken := m.byIP[ip]; !taken {
-				m.byIP[ip] = i
-			}
-		}
-	}
+	m.indexAssets()
 
 	// Claims count for every MAC, also one that is left out below: its address is
 	// still not free for another.
@@ -166,47 +160,100 @@ func newMerger(macs map[string]*entry, in MergeInput) *merger {
 				c = &claimants{}
 				m.claims[a] = c
 			}
-			if onlyProbed(spots) {
+			switch {
+			case claimedHere(spots):
+				c.here = append(c.here, mac)
+			case !onlyProbed(spots):
+				c.elsewhere = append(c.elsewhere, mac)
+			default:
 				c.answered = append(c.answered, mac)
-			} else {
-				c.unprompted = append(c.unprompted, mac)
 			}
 		}
 	}
+	m.groupDevices()
+	return m
+}
 
-	hidden := map[string]bool{}
-	for _, set := range []map[string]bool{in.OwnMACs, in.ExcludeMACs} {
+// indexAssets fills byMAC, byAddr, held and usedIDs.
+func (m *merger) indexAssets() {
+	for i, a := range m.in.Assets {
+		m.usedIDs[a.ExternalID] = true
+		// Several assets can share a MAC. The one keyed on it comes first, then
+		// the one recorded first, so that a new asset does not take its place.
+		if mac := assetMAC(a); mac != "" {
+			if a.ExternalID == "mac:"+mac {
+				m.byMAC[mac] = slices.Insert(m.byMAC[mac], 0, i)
+			} else {
+				m.byMAC[mac] = append(m.byMAC[mac], i)
+			}
+		}
+		m.held[i] = map[netip.Addr]bool{}
+		if ip := assetAddr(a); ip.IsValid() {
+			m.held[i][ip] = true
+			if _, taken := m.byAddr[ip]; !taken && !linkLocal6(ip) {
+				m.byAddr[ip] = i
+			}
+		}
+	}
+	for i, a := range m.in.Assets {
+		for _, al := range a.NetworkAliases {
+			ip, err := netip.ParseAddr(al.Address)
+			if err != nil {
+				continue
+			}
+			ip = plain(ip)
+			m.held[i][ip] = true
+			if _, taken := m.byAddr[ip]; !taken && !linkLocal6(ip) {
+				m.byAddr[ip] = i
+			}
+		}
+	}
+}
+
+// groupDevices ties port MACs to their chassis and leaves out what is not a
+// device to report.
+func (m *merger) groupDevices() {
+	listed := map[string]bool{}
+	for _, set := range []map[string]bool{m.in.OwnMACs, m.in.ExcludeMACs} {
 		for s, on := range set {
 			if mac, ok := canonicalMAC(s); ok && on {
-				hidden[mac] = true
+				listed[mac] = true
 			}
 		}
 	}
-	hiddenDevice := map[string]bool{}
-	for _, mac := range slices.Sorted(maps.Keys(macs)) {
-		if virtual(mac) {
-			continue
+	// A port that names two chassis MACs is not tied to either, and a made-up or
+	// shared MAC does not identify a switch.
+	chassis, named := map[string]string{}, map[string]bool{}
+	for mac, e := range m.macs {
+		if len(e.chassis) == 1 && !virtual(mac) && !randomised(e.chassis[0]) && !virtual(e.chassis[0]) {
+			chassis[mac] = e.chassis[0]
+			if e.chassis[0] != mac {
+				named[e.chassis[0]] = true
+			}
 		}
-		e, key := macs[mac], mac
-		// A made-up or shared chassis MAC does not identify a switch.
-		if c := e.chassis; c != "" && !e.chassisMixed && !randomised(c) && !virtual(c) {
+	}
+	for _, mac := range slices.Sorted(maps.Keys(m.macs)) {
+		e, key := m.macs[mac], mac
+		// The chassis of other ports is a device of its own, whatever it names.
+		if c := chassis[mac]; c != "" && !named[mac] {
 			key = c
 		}
+		m.keyOf[mac] = key
 		m.devices[key] = append(m.devices[key], mac)
-		if hidden[mac] || hidden[key] || m.excluded(e) || m.assetExcluded(mac) || m.assetExcluded(key) {
-			hiddenDevice[key] = true
+		hide := virtual(mac) || e.chassisFull || listed[mac] || m.excluded(e) || m.assetExcluded(mac)
+		for _, c := range e.chassis {
+			hide = hide || listed[c] || m.assetExcluded(c)
+		}
+		if hide {
+			m.hidden[key] = true
 		}
 	}
-	for key := range hiddenDevice {
-		delete(m.devices, key)
-	}
-	return m
 }
 
 // discardUnproven removes the addresses that an answer to our probe does not
 // prove: those of a proxy ARP gateway, and one that also came in a frame a router
-// may have forwarded, because that router answers for it by proxy ARP too. What it
-// removes is still an address the exclusions apply to, so it stays in unconfirmed.
+// may have forwarded, because that router answers for it by proxy ARP too. The
+// second kind stays in unconfirmed, where the exclusions still see it.
 func (e *entry) discardUnproven() {
 	var answered [2]int
 	for a, spots := range e.addrs {
@@ -214,19 +261,11 @@ func (e *entry) discardUnproven() {
 			answered[family(a)]++
 		}
 	}
-	for a, spots := range e.addrs {
+	maps.DeleteFunc(e.addrs, func(a netip.Addr, spots []spot) bool {
 		f := family(a)
-		if !onlyProbed(spots) {
-			continue
-		}
-		if e.proxy[f] || answered[f] > maxProxied || e.unconfirmed[a] || e.unconfirmedFull && a.Is4() {
-			delete(e.addrs, a)
-			if e.unconfirmed == nil {
-				e.unconfirmed = map[netip.Addr]bool{}
-			}
-			e.unconfirmed[a] = true
-		}
-	}
+		return onlyProbed(spots) &&
+			(e.proxy[f] || answered[f] > maxProxied || e.unconfirmed[a] || e.unconfirmedFull && a.Is4())
+	})
 }
 
 // excluded reports whether an address exclusion covers any address e was seen
@@ -251,116 +290,208 @@ func (m *merger) excluded(e *entry) bool {
 	return false
 }
 
-// assetExcluded reports whether the asset with this MAC has an excluded address.
+// assetExcluded reports whether an asset with this MAC has an excluded address.
 func (m *merger) assetExcluded(mac string) bool {
-	i, ok := m.byMAC[mac]
-	return ok && scope.Contains(m.in.ExcludePrefixes, assetAddr(m.in.Assets[i]))
+	return slices.ContainsFunc(m.byMAC[mac], func(i int) bool {
+		return scope.Contains(m.in.ExcludePrefixes, assetAddr(m.in.Assets[i]))
+	})
 }
 
-// owns reports whether a, a free address, goes to mac.
-func (m *merger) owns(mac string, a netip.Addr) bool {
+// winner returns the MAC that gets a, an address no asset has, or "". A claim
+// here comes before one from another VLAN, and among equals the lowest MAC has
+// it. An answer to our probe counts only if nobody claims the address and nobody
+// else answered: the other one may be a proxy.
+func (m *merger) winner(a netip.Addr) string {
 	c := m.claims[a]
-	if len(c.unprompted) == 0 {
-		return len(c.answered) == 1 && c.answered[0] == mac
-	}
-	for _, o := range c.unprompted {
-		if !virtual(o) {
-			return o == mac
+	for i, macs := range [][]string{c.here, c.elsewhere} {
+		for _, mac := range macs {
+			if virtual(mac) {
+				continue
+			}
+			// A made-up MAC without an asset is not reported, so the address
+			// would be lost with it. An in-scope address claimed here gives it
+			// one.
+			key := m.keyOf[mac]
+			getsAsset := i == 0 && !m.settled || m.own[mac] != nil
+			if !randomised(key) || m.hidden[key] || getsAsset {
+				return mac
+			}
 		}
 	}
-	return false
+	if len(c.here)+len(c.elsewhere) == 0 && len(c.answered) == 1 {
+		return c.answered[0]
+	}
+	return ""
 }
 
-// device distributes what was seen of one device over its assets.
-func (m *merger) device(key string, macs []string) {
-	var rest draft // of the MACs that have no asset
-	var home *draft
-	if i, ok := m.byMAC[key]; ok {
-		home = m.update(i)
+// inScopeHere reports an address that the sweep covers and that is on this link.
+func (m *merger) inScopeHere(a netip.Addr, spots []spot) bool {
+	return a.Is4() && untagged(spots) && scope.Contains(m.in.Scope, a)
+}
+
+// settle creates the assets for the free in-scope addresses of a device, and
+// decides which asset the other addresses of each of its MACs go to: the one that
+// has the MAC, else a new one with it, else the first of the device that was
+// recorded without a MAC. own stays empty if there is none.
+func (m *merger) settle(key string, macs []string) {
+	free := map[string][]netip.Addr{}
+	for _, mac := range macs {
+		addrs := m.macs[mac].addrs
+		for _, a := range slices.SortedFunc(maps.Keys(addrs), netip.Addr.Compare) {
+			if linkLocal6(a) {
+				continue
+			}
+			i, recorded := m.byAddr[a]
+			switch {
+			case !recorded:
+				if m.inScopeHere(a, addrs[a]) && m.winner(a) == mac {
+					free[mac] = append(free[mac], a)
+				}
+			case assetAddr(m.in.Assets[i]) == a && assetMAC(m.in.Assets[i]) == "" && m.claimant(i, a) == key:
+				if !slices.Contains(m.macless[key], i) {
+					m.macless[key] = append(m.macless[key], i)
+				}
+			}
+		}
 	}
-	accounted := true // every MAC in rest is the holder of a recorded address
+	macless := m.macless[key]
+	slices.SortFunc(macless, func(i, j int) int {
+		return assetAddr(m.in.Assets[i]).Compare(assetAddr(m.in.Assets[j]))
+	})
 
 	for _, mac := range macs {
-		e := m.macs[mac]
-		var own *draft // the asset with this MAC
-		if i, ok := m.byMAC[mac]; ok {
-			own = m.update(i)
-		}
-		var others, inScope []netip.Addr
-		held := false
-		for _, a := range slices.SortedFunc(maps.Keys(e.addrs), netip.Addr.Compare) {
-			if linkLocal6(a) {
-				others = append(others, a)
-				continue
-			}
-			if i, recorded := m.byIP[a]; recorded {
-				// An asset without a MAC is this device if nobody else claims
-				// its address. With another MAC it is another device.
-				if assetMAC(m.in.Assets[i]) == "" {
-					held = true
-					if c := m.claims[a].unprompted; own == nil && len(c) == 1 && c[0] == mac {
-						own = m.update(i)
-					}
-				}
-				continue
-			}
-			switch {
-			case !m.owns(mac, a):
-			case a.Is4() && scope.Contains(m.in.Scope, a):
-				inScope = append(inScope, a)
-			default:
-				others = append(others, a)
-			}
-		}
-
-		_, haveMAC := m.byMAC[mac]
-		alone := own == nil && len(inScope) < 2 // at most one asset has this MAC
-		for _, a := range inScope {
+		withMAC := m.byMAC[mac]
+		alone := len(withMAC)+len(macless) == 0 && len(free[mac]) < 2 // at most one asset has this MAC
+		for _, a := range free[mac] {
 			d := &draft{id: "mac:" + mac, mac: mac, ip: a, macs: []string{mac}}
-			if haveMAC || m.usedIDs[d.id] {
+			if len(withMAC) > 0 || m.usedIDs[d.id] {
 				d.id = "ip:" + a.String()
 			}
 			if m.usedIDs[d.id] {
 				continue // an asset has this id with another address
 			}
 			m.usedIDs[d.id] = true
-			d.names = e.usableNames(alone)
+			d.names = m.macs[mac].usableNames(alone)
 			m.created = append(m.created, d)
-			if own == nil {
-				own = d
+			if m.own[mac] == nil {
+				m.own[mac] = d
 			}
 		}
+		if len(withMAC) > 0 {
+			m.own[mac] = m.update(withMAC[0])
+		}
+		if m.own[mac] == nil && len(macless) > 0 {
+			m.own[mac] = m.update(macless[0])
+		}
+	}
+}
 
-		if own != nil {
+// claimant returns the device that asset i, recorded without a MAC, belongs to:
+// of those that claim its address a here, the only one, or else the one the asset
+// already has most other addresses of, the lowest of equals. "" means it is open.
+func (m *merger) claimant(i int, a netip.Addr) string {
+	var keys []string
+	for _, mac := range m.claims[a].here {
+		keys = insert(keys, m.keyOf[mac])
+	}
+	if len(keys) == 1 {
+		return keys[0]
+	}
+	best, most := "", 0
+	for _, key := range keys {
+		shared := map[netip.Addr]bool{}
+		for _, mac := range m.devices[key] {
+			for b := range m.macs[mac].addrs {
+				if b != a && m.held[i][b] {
+					shared[b] = true
+				}
+			}
+		}
+		if len(shared) > most {
+			best, most = key, len(shared)
+		}
+	}
+	return best
+}
+
+// device distributes the other addresses of one device over its assets.
+func (m *merger) device(key string, macs []string) {
+	var rest draft    // of the MACs that have no asset
+	accounted := true // each of them has the address of a recorded asset
+	for _, mac := range macs {
+		e := m.macs[mac]
+		var others []netip.Addr
+		holds := false
+		for a, spots := range e.addrs {
+			if linkLocal6(a) {
+				if !m.deviceHolds(key, macs, a) {
+					others = append(others, a)
+				}
+			} else if i, recorded := m.byAddr[a]; recorded {
+				// An asset without a MAC may be this device.
+				holds = holds || untagged(spots) && assetMAC(m.in.Assets[i]) == ""
+			} else if !m.inScopeHere(a, spots) && m.winner(a) == mac {
+				others = append(others, a)
+			}
+		}
+		if own := m.own[mac]; own != nil {
 			own.addrs = append(own.addrs, others...)
 			own.macs = insert(own.macs, mac)
-			if home == nil {
-				home = own
-			}
 			continue
 		}
 		rest.addrs = append(rest.addrs, others...)
 		rest.macs = insert(rest.macs, mac)
 		rest.names = append(rest.names, e.usableNames(true)...)
-		accounted = accounted && held
+		accounted = accounted && holds
+	}
+	if len(rest.macs) == 0 {
+		return
 	}
 
-	switch {
-	case len(rest.macs) == 0:
-	case home != nil:
+	if home := m.home(key, macs); home != nil {
 		home.addrs = append(home.addrs, rest.addrs...)
 		for _, mac := range rest.macs {
 			home.macs = insert(home.macs, mac)
 		}
 		home.names = append(home.names, rest.names...)
-	case randomised(key), len(rest.addrs) == 0 && accounted, m.usedIDs["mac:"+key]:
-		// A made-up MAC without an in-scope address would come back as a new
-		// device every day.
-	default:
-		rest.id, rest.mac = "mac:"+key, key
-		m.usedIDs[rest.id] = true
-		m.created = append(m.created, &rest)
+		return
 	}
+	// A made-up MAC without an in-scope address would come back as a new device
+	// every day.
+	if randomised(key) || len(rest.addrs) == 0 && accounted || m.usedIDs["mac:"+key] {
+		return
+	}
+	rest.id, rest.mac = "mac:"+key, key
+	m.usedIDs[rest.id] = true
+	m.created = append(m.created, &rest)
+}
+
+// deviceHolds reports whether an asset of the device has a, so that a link-local
+// address stays where the device first got it.
+func (m *merger) deviceHolds(key string, macs []string, a netip.Addr) bool {
+	assets := slices.Concat(m.byMAC[key], m.macless[key])
+	for _, mac := range macs {
+		assets = append(assets, m.byMAC[mac]...)
+	}
+	return slices.ContainsFunc(assets, func(i int) bool { return m.held[i][a] })
+}
+
+// home returns the asset for the ports of a device that have none of their own:
+// the one with the chassis MAC, else that of the lowest port. Nil means the
+// device has no asset yet.
+func (m *merger) home(key string, macs []string) *draft {
+	if m.keyOf[key] == key && m.own[key] != nil {
+		return m.own[key]
+	}
+	if assets := m.byMAC[key]; len(assets) > 0 {
+		return m.update(assets[0])
+	}
+	for _, mac := range macs {
+		if own := m.own[mac]; own != nil {
+			return own
+		}
+	}
+	return nil
 }
 
 func (m *merger) update(i int) *draft {
@@ -388,7 +519,7 @@ func (e *entry) usableNames(alone bool) []seenName {
 func (m *merger) changes() []Change {
 	var out []Change
 	for i, d := range m.updates {
-		if c, news := m.addition(m.in.Assets[i], d); news {
+		if c, news := m.addition(m.in.Assets[i], m.held[i], d); news {
 			out = append(out, c)
 		}
 	}
@@ -401,15 +532,9 @@ func (m *merger) changes() []Change {
 }
 
 // addition is the change to an existing asset, and whether it says anything new.
-func (m *merger) addition(a payload.AssetItem, d *draft) (Change, bool) {
+func (m *merger) addition(a payload.AssetItem, held map[netip.Addr]bool, d *draft) (Change, bool) {
 	c := Change{Existing: a.ExternalID}
-	known := map[netip.Addr]bool{assetAddr(a): true}
-	for _, al := range a.NetworkAliases {
-		if ip, err := netip.ParseAddr(al.Address); err == nil {
-			known[plain(ip)] = true
-		}
-	}
-	d.addrs = slices.DeleteFunc(d.addrs, func(ip netip.Addr) bool { return known[ip] })
+	d.addrs = slices.DeleteFunc(d.addrs, func(ip netip.Addr) bool { return held[ip] })
 	c.Asset.NetworkAliases = m.aliases(d)
 
 	ev := m.evidence(d)
@@ -439,14 +564,14 @@ func (m *merger) asset(d *draft) Change {
 	case inScope:
 	case !ip.IsValid():
 		c.SkipReason = payload.PortScanReasonNoAddress
-	case ip.Is4() && scope.IsPrivate(ip):
+	case ip.Is4() && (scope.IsPrivate(ip) || scope.Contains(m.in.Scope, ip)): // in scope: another VLAN
 		c.SkipReason = payload.PortScanReasonForeignRange
 	case ip.Is4():
 		c.SkipReason = payload.PortScanReasonPublicAddress
 	default:
 		c.DialAddr, c.SkipReason = m.dial(d)
 	}
-	if m.in.Late {
+	if m.in.Late && c.SkipReason == "" { // a reason that also holds next time stays
 		c.DialAddr, c.SkipReason = "", payload.PortScanReasonSeenLate
 	}
 

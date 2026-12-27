@@ -24,6 +24,7 @@ const (
 	maxAddrsPerMAC  = 256 // addresses the MAC claimed unprompted
 	maxProbedPerMAC = 64  // per address family; also the unconfirmed addresses
 	maxNamesPerMAC  = 8   // confirmed and unconfirmed names each
+	maxChassis      = 4   // chassis MACs one port may name
 )
 
 // maxProxied is how many addresses one MAC may answer our probes for and still
@@ -48,10 +49,10 @@ type entry struct {
 	// vlan is the one VLAN of all frames; vlanMixed means they differ.
 	vlan      int
 	vlanMixed bool
-	// chassis is the MAC from a "mac:" chassis ID; chassisMixed means the
-	// frames name more than one.
-	chassis      string
-	chassisMixed bool
+	// chassis holds every MAC from a "mac:" chassis ID; chassisFull means there
+	// were more.
+	chassis     []string
+	chassisFull bool
 
 	addrs       map[netip.Addr][]spot
 	unconfirmed map[netip.Addr]bool
@@ -111,8 +112,12 @@ func (t *Table) Add(s Sighting) {
 	e.vlanMixed = e.vlanMixed || e.vlan != s.VLAN
 	if id, isMAC := strings.CutPrefix(s.ChassisID, "mac:"); isMAC {
 		if id, ok := canonicalMAC(id); ok {
-			e.chassisMixed = e.chassisMixed || e.chassis != "" && e.chassis != id
-			e.chassis = id
+			if c := insert(e.chassis, id); len(c) <= maxChassis {
+				e.chassis = c
+			} else {
+				e.chassisFull = true
+				t.dropped[s.Interface] = true
+			}
 		}
 	}
 
@@ -256,7 +261,8 @@ type Claim struct {
 // ForeignIPv4 returns the private IPv4 addresses outside known that a device
 // claimed by unprompted ARP: the ranges worth an ARP sweep. A public address
 // never appears, and neither does one learnt only from another protocol or from
-// an answer to our own probe. The order is by interface, address, then MAC, with
+// an answer to our own probe, or a self-assigned one (169.254.0.0/16), which
+// belongs to no range. The order is by interface, address, then MAC, with
 // one entry for each interface. The caller applies its exclusions.
 func (t *Table) ForeignIPv4(known []netip.Prefix) []Claim {
 	t.mu.Lock()
@@ -264,7 +270,7 @@ func (t *Table) ForeignIPv4(known []netip.Prefix) []Claim {
 	var out []Claim
 	for mac, e := range t.macs {
 		for a, spots := range e.addrs {
-			if !a.Is4() || !scope.IsPrivate(a) || scope.Contains(known, a) {
+			if !a.Is4() || a.IsLinkLocalUnicast() || !scope.IsPrivate(a) || scope.Contains(known, a) {
 				continue
 			}
 			tagged := map[string]bool{}
@@ -292,7 +298,8 @@ func (t *Table) snapshot() map[string]*entry {
 	out := make(map[string]*entry, len(t.macs))
 	for mac, e := range t.macs {
 		c := *e
-		c.ifaces, c.sources, c.names = slices.Clone(e.ifaces), slices.Clone(e.sources), slices.Clone(e.names)
+		c.ifaces, c.sources = slices.Clone(e.ifaces), slices.Clone(e.sources)
+		c.chassis, c.names = slices.Clone(e.chassis), slices.Clone(e.names)
 		c.unconfirmed = maps.Clone(e.unconfirmed)
 		c.addrs = make(map[netip.Addr][]spot, len(e.addrs))
 		for a, spots := range e.addrs {
@@ -306,6 +313,17 @@ func (t *Table) snapshot() map[string]*entry {
 // has reports whether one of the spots has the given bit.
 func has(spots []spot, bit uint8) bool {
 	return slices.ContainsFunc(spots, func(s spot) bool { return s.how&bit != 0 })
+}
+
+// untagged reports an address seen on the link this machine is on, not only in
+// another VLAN.
+func untagged(spots []spot) bool {
+	return slices.ContainsFunc(spots, func(s spot) bool { return !s.tagged })
+}
+
+// claimedHere reports an address claimed unprompted in an untagged frame.
+func claimedHere(spots []spot) bool {
+	return slices.ContainsFunc(spots, func(s spot) bool { return !s.tagged && s.how&unprompted != 0 })
 }
 
 // onlyProbed reports an address known only from answers to our own probes.

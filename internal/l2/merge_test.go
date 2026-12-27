@@ -188,8 +188,11 @@ func TestMerge(t *testing.T) {
 			[]Sighting{seen(hostMAC, "arp", "203.0.113.7")},
 			[]string{"new mac:" + hostMAC + " ip=203.0.113.7 l2_only=true l2_source=arp" + notScanned("public_address")}},
 		{"private before public, routable before self-assigned", MergeInput{},
-			[]Sighting{seen(hostMAC, "arp", "20.1.1.1"), seen(hostMAC, "arp", "169.254.3.4"), seen(hostMAC, "arp", foreign)},
-			[]string{"new mac:" + hostMAC + " ip=" + foreign + " aka=20.1.1.1 aka=169.254.3.4 l2_only=true l2_source=arp" + notScanned("foreign_range")}},
+			[]Sighting{seen(hostMAC, "arp", "192.0.2.1"), seen(hostMAC, "arp", "169.254.3.4"), seen(hostMAC, "arp", "192.168.20.5")},
+			[]string{"new mac:" + hostMAC + " ip=192.168.20.5 aka=192.0.2.1 aka=169.254.3.4 l2_only=true l2_source=arp" + notScanned("foreign_range")}},
+		{"a virtual MAC claims it too", MergeInput{},
+			[]Sighting{seen("00:00:5e:00:01:07", "arp", foreign), seen(hostMAC, "arp", foreign)},
+			[]string{foreignHost(hostMAC, foreign)}},
 
 		// IPv6.
 		{"IPv6 only", MergeInput{},
@@ -204,6 +207,9 @@ func TestMerge(t *testing.T) {
 		{"global only: the port stage refuses it", MergeInput{},
 			[]Sighting{seen(hostMAC, "ndp", "2001:db8::5")},
 			[]string{"new mac:" + hostMAC + " ip=2001:db8::5 l2_only=true l2_source=ndp" + notScanned("public_address")}},
+		{"global only, in scope", MergeInput{Scope: prefixes("2001:db8::/64")},
+			[]Sighting{seen(hostMAC, "ndp", "2001:db8::5")},
+			[]string{"new mac:" + hostMAC + " ip=2001:db8::5 l2_source=ndp dial=2001:db8::5"}},
 		{"IPv6 of an inventoried host, no zone in the alias", MergeInput{Assets: inventoried},
 			[]Sighting{seen(hostMAC, "ndp", linkAddr+"%eth0")},
 			[]string{"update mac:" + hostMAC + " aka=" + linkAddr + " l2_source=ndp"}},
@@ -280,6 +286,13 @@ func TestMerge(t *testing.T) {
 			},
 			[]string{"update mac:" + hostMAC + " l2_source=lldp", "update mac:" + otherMAC + " aka=" + foreign + " l2_source=arp,lldp"}},
 
+		{"a chassis that names another chassis keeps its own ports", MergeInput{},
+			[]Sighting{
+				seen(hostMAC, "lldp", "", chassis("mac:"+otherMAC)), seen(otherMAC, "lldp", "", chassis("mac:"+thirdMAC)),
+				seen(thirdMAC, "stp", ""),
+			},
+			[]string{bare(otherMAC, "lldp"), bare(thirdMAC, "stp")}},
+
 		// Proxy ARP.
 		{"17 probed answers", MergeInput{}, answers(hostMAC, 17), []string{bare(hostMAC, "arp")}},
 		{"16 probed answers", MergeInput{}, answers(hostMAC, 16), []string{sixteen.String()}},
@@ -321,7 +334,23 @@ func TestMerge(t *testing.T) {
 				"new mac:" + hostMAC + " ip=" + inScope + " host=one.local l2_source=arp,dhcp,mdns",
 			}},
 
+		{"the better protocol names the host", MergeInput{},
+			[]Sighting{seen(hostMAC, "dhcp", "", called("alpha")), seen(hostMAC, "mdns", "", called("zeta.local"))},
+			[]string{"new mac:" + hostMAC + " host=zeta.local l2_only=true l2_source=dhcp,mdns" + notScanned("no_address")}},
+
 		// Randomised MACs.
+		{"a randomised MAC without an asset takes no address", MergeInput{},
+			[]Sighting{seen(randomMAC, "arp", foreign), seen("06:00:5e:00:53:01", "arp", foreign), seen("08:00:5e:00:53:01", "arp", foreign)},
+			[]string{foreignHost("08:00:5e:00:53:01", foreign)}},
+		{"a randomised MAC with an asset does", MergeInput{},
+			[]Sighting{seen(randomMAC, "arp", foreign+" "+inScope), seen("08:00:5e:00:53:01", "arp", foreign)},
+			[]string{
+				"new mac:" + randomMAC + " ip=" + inScope + " aka=" + foreign + " l2_source=arp",
+				bare("08:00:5e:00:53:01", "arp"),
+			}},
+		{"what a phone claims is not its proxy's", MergeInput{},
+			[]Sighting{seen(randomMAC, "arp", foreign), seen(hostMAC, "arp", foreign, probed)},
+			[]string{bare(hostMAC, "arp")}},
 		{"randomised MAC, L2 only", MergeInput{},
 			[]Sighting{seen(randomMAC, "arp", foreign), seen(randomMAC, "ndp", linkAddr)}, nil},
 		{"randomised MAC with an asset", MergeInput{Assets: []payload.AssetItem{known("mac:"+randomMAC, inScope, randomMAC)}},
@@ -344,6 +373,29 @@ func TestMerge(t *testing.T) {
 			[]Sighting{seen(otherMAC, "lldp", "", chassis("mac:"+hostMAC)), seen(otherMAC, "ndp", "fe80::2")}, nil},
 		{"excluded link-local IPv6", MergeInput{ExcludePrefixes: prefixes(linkAddr + "/128")},
 			[]Sighting{seen(hostMAC, "ndp", linkAddr+"%eth0")}, nil},
+		{"excluded chassis, locally administered", MergeInput{ExcludeMACs: ownSet(randomMAC)},
+			[]Sighting{seen(hostMAC, "lldp", "", chassis("mac:"+randomMAC)), seen(hostMAC, "arp", foreign)}, nil},
+		{"own chassis, locally administered", MergeInput{OwnMACs: ownSet(randomMAC)},
+			[]Sighting{seen(hostMAC, "lldp", "", chassis("mac:"+randomMAC))}, nil},
+		{"excluded chassis, virtual", MergeInput{ExcludeMACs: ownSet("00:00:5e:00:01:07")},
+			[]Sighting{seen(hostMAC, "lldp", "", chassis("mac:00:00:5e:00:01:07"))}, nil},
+		{"two chassis, one excluded", MergeInput{ExcludeMACs: ownSet(otherMAC)},
+			[]Sighting{seen(hostMAC, "lldp", "", chassis("mac:"+thirdMAC)), seen(hostMAC, "lldp", "", chassis("mac:"+otherMAC))}, nil},
+		{"too many chassis", MergeInput{},
+			[]Sighting{
+				seen(hostMAC, "lldp", "", chassis("mac:"+nthMAC(1))), seen(hostMAC, "lldp", "", chassis("mac:"+nthMAC(2))),
+				seen(hostMAC, "lldp", "", chassis("mac:"+nthMAC(3))), seen(hostMAC, "lldp", "", chassis("mac:"+nthMAC(4))),
+				seen(hostMAC, "lldp", "", chassis("mac:"+nthMAC(5))),
+			}, nil},
+		{"proxy answered for an excluded address", MergeInput{ExcludePrefixes: prefixes("172.20.30.105/32")},
+			append(answers(hostMAC, 20), seen(hostMAC, "arp", foreign)),
+			[]string{foreignHost(hostMAC, foreign)}},
+		{"proxy claims an excluded address", MergeInput{ExcludePrefixes: prefixes(foreign + "/32")},
+			append(answers(hostMAC, 20), seen(hostMAC, "arp", foreign)), nil},
+		{"answered for an excluded address, no proxy", MergeInput{ExcludePrefixes: prefixes("172.20.30.105/32")},
+			answers(hostMAC, 10), nil},
+		{"answered for an excluded address, also unconfirmed", MergeInput{ExcludePrefixes: prefixes(foreign + "/32")},
+			[]Sighting{seen(hostMAC, "netbios", "", unconfirmed(foreign)), seen(hostMAC, "arp", foreign, probed)}, nil},
 		{"excluded port hides its chassis", MergeInput{ExcludeMACs: ownSet(hostMAC)},
 			[]Sighting{seen(hostMAC, "lldp", "", chassis("mac:"+thirdMAC)), seen(otherMAC, "lldp", "", chassis("mac:"+thirdMAC))}, nil},
 
@@ -351,6 +403,13 @@ func TestMerge(t *testing.T) {
 		{"asset without MAC, claimed by ARP", MergeInput{Assets: []payload.AssetItem{known("ip:"+inScope, inScope, "")}},
 			[]Sighting{seen(hostMAC, "arp", inScope), seen(hostMAC, "ndp", linkAddr)},
 			[]string{"update ip:" + inScope + " aka=" + linkAddr + " l2_source=arp,ndp"}},
+		{"asset without MAC, and one with the MAC", MergeInput{Assets: []payload.AssetItem{
+			known("ip:"+inScope, inScope, ""), known("mac:"+hostMAC, "192.168.10.21", hostMAC)}},
+			[]Sighting{seen(hostMAC, "arp", inScope), seen(hostMAC, "ndp", linkAddr)},
+			[]string{"update mac:" + hostMAC + " aka=" + linkAddr + " l2_source=arp,ndp"}},
+		{"asset without MAC, and a new in-scope address", MergeInput{Assets: []payload.AssetItem{known("ip:"+inScope, inScope, "")}},
+			[]Sighting{seen(hostMAC, "arp", inScope+" 192.168.10.21"), seen(hostMAC, "ndp", linkAddr)},
+			[]string{"new mac:" + hostMAC + " ip=192.168.10.21 aka=" + linkAddr + " l2_source=arp,ndp"}},
 		{"asset without MAC, two claimants", MergeInput{Assets: []payload.AssetItem{known("ip:"+inScope, inScope, "")}},
 			[]Sighting{seen(hostMAC, "arp", inScope), seen(otherMAC, "arp", inScope), seen(otherMAC, "ndp", linkAddr)},
 			[]string{"new mac:" + otherMAC + " ip=" + linkAddr + " l2_source=arp,ndp dial=" + linkAddr + "%eth0"}},
@@ -368,6 +427,27 @@ func TestMerge(t *testing.T) {
 		{"two VLANs", MergeInput{},
 			[]Sighting{seen(hostMAC, "arp", foreign, vlan(20)), seen(hostMAC, "arp", "172.20.31.1", vlan(30))},
 			[]string{"new mac:" + hostMAC + " ip=" + foreign + " aka=172.20.31.1 l2_only=true l2_source=arp" + notScanned("foreign_range")}},
+		{"in-scope address in another VLAN", MergeInput{},
+			[]Sighting{seen(hostMAC, "arp", inScope, vlan(20))},
+			[]string{"new mac:" + hostMAC + " ip=" + inScope + " l2_only=true l2_source=arp l2_vlan=20" + notScanned("foreign_range")}},
+		{"in-scope address in another VLAN and untagged", MergeInput{},
+			[]Sighting{seen(hostMAC, "arp", inScope, vlan(20)), seen(hostMAC, "arp", inScope)},
+			[]string{"new mac:" + hostMAC + " ip=" + inScope + " l2_source=arp"}},
+		{"the same address here and in another VLAN", MergeInput{},
+			[]Sighting{seen(hostMAC, "arp", inScope, vlan(20)), seen(otherMAC, "arp", inScope)},
+			[]string{
+				"new mac:" + hostMAC + " l2_only=true l2_source=arp l2_vlan=20" + notScanned("no_address"),
+				"new mac:" + otherMAC + " ip=" + inScope + " l2_source=arp",
+			}},
+		{"asset without MAC, claimed in another VLAN", MergeInput{Assets: []payload.AssetItem{known("ip:"+inScope, inScope, "")}},
+			[]Sighting{seen(hostMAC, "arp", inScope, vlan(20)), seen(hostMAC, "arp", foreign, vlan(20))},
+			[]string{"new mac:" + hostMAC + " ip=" + foreign + " l2_only=true l2_source=arp l2_vlan=20" + notScanned("foreign_range")}},
+		{"asset without MAC, claimed here and in another VLAN", MergeInput{Assets: []payload.AssetItem{known("ip:"+inScope, inScope, "")}},
+			[]Sighting{seen(hostMAC, "arp", inScope, vlan(20)), seen(otherMAC, "arp", inScope), seen(otherMAC, "ndp", linkAddr)},
+			[]string{
+				"update ip:" + inScope + " aka=" + linkAddr + " l2_source=arp,ndp",
+				"new mac:" + hostMAC + " l2_only=true l2_source=arp l2_vlan=20" + notScanned("no_address"),
+			}},
 		{"one MAC on two interfaces", MergeInput{},
 			[]Sighting{seen(hostMAC, "ndp", linkAddr, on("eth1")), seen(hostMAC, "ndp", linkAddr)},
 			[]string{"new mac:" + hostMAC + " ip=" + linkAddr + " l2_source=ndp dial=" + linkAddr + "%eth0"}},
@@ -376,17 +456,24 @@ func TestMerge(t *testing.T) {
 			[]string{foreignHost(hostMAC, "172.20.30.1"), foreignHost(otherMAC, "172.20.31.1")}},
 
 		// Late merge.
-		{"late", MergeInput{Late: true},
-			[]Sighting{seen(hostMAC, "ndp", linkAddr), seen(otherMAC, "arp", inScope), seen(thirdMAC, "arp", foreign)},
+		{"late: a lasting reason stays", MergeInput{Late: true},
+			[]Sighting{
+				seen(hostMAC, "ndp", linkAddr), seen(otherMAC, "arp", inScope), seen(thirdMAC, "arp", foreign),
+				seen("00:00:5e:00:53:04", "arp", "203.0.113.7"), seen("00:00:5e:00:53:05", "stp", ""),
+			},
 			[]string{
 				"new mac:" + hostMAC + " ip=" + linkAddr + " l2_only=true l2_source=ndp" + notScanned("seen_late"),
 				"new mac:" + otherMAC + " ip=" + inScope + " l2_source=arp" + notScanned("seen_late"),
-				"new mac:" + thirdMAC + " ip=" + foreign + " l2_only=true l2_source=arp" + notScanned("seen_late"),
+				foreignHost(thirdMAC, foreign),
+				"new mac:00:00:5e:00:53:04 ip=203.0.113.7 l2_only=true l2_source=arp" + notScanned("public_address"),
+				bare("00:00:5e:00:53:05", "stp"),
 			}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tc.in.Scope = lan
+			if tc.in.Scope == nil {
+				tc.in.Scope = lan
+			}
 			before, _ := json.Marshal(tc.in.Assets)
 			reversed := slices.Clone(tc.ss)
 			slices.Reverse(reversed)
@@ -428,28 +515,86 @@ func TestMergeVendorAndEmptyLists(t *testing.T) {
 	}
 }
 
-// TestMergeAgain merges, applies the result, and merges the same table late:
-// nothing is new, and a new sighting only adds an alias.
+// apply adds changes to assets the way the engine does.
+func apply(assets []payload.AssetItem, changes []Change) []payload.AssetItem {
+	assets = slices.Clone(assets)
+	for _, c := range changes {
+		if c.Existing == "" {
+			assets = append(assets, c.Asset)
+			continue
+		}
+		i := slices.IndexFunc(assets, func(a payload.AssetItem) bool { return a.ExternalID == c.Existing })
+		a := &assets[i]
+		a.NetworkAliases = append(slices.Clone(a.NetworkAliases), c.Asset.NetworkAliases...)
+		if c.Asset.Classification != nil {
+			ev := map[string]string{}
+			if a.Classification != nil {
+				maps.Copy(ev, a.Classification.Evidence)
+			}
+			maps.Copy(ev, c.Asset.Classification.Evidence)
+			a.Classification = &payload.ClassificationEvidence{Evidence: ev}
+		}
+	}
+	return assets
+}
+
+func showAll(changes []Change) string {
+	var out []string
+	for _, c := range changes {
+		out = append(out, show(c))
+	}
+	return strings.Join(out, "\n  ")
+}
+
+// TestMergeAgain merges, applies the result, and merges late: without news
+// nothing changes, and what is new respects what the first merge decided.
 func TestMergeAgain(t *testing.T) {
-	tab := tableOf(
-		seen(hostMAC, "arp", foreign), seen(hostMAC, "ndp", linkAddr), seen(otherMAC, "stp", ""),
-		seen(thirdMAC, "arp", inScope), seen(thirdMAC, "arp", "192.168.10.21"), seen(thirdMAC, "ndp", "fe80::3"),
-	)
-	in := MergeInput{Scope: prefixes("192.168.10.0/24")}
-	for _, c := range Merge(tab, in) {
-		in.Assets = append(in.Assets, c.Asset)
+	macless := []payload.AssetItem{known("ip:"+inScope, inScope, "")}
+	cases := []struct {
+		name        string
+		assets      []payload.AssetItem
+		first, late []Sighting
+		want        []string
+	}{
+		{"a device gets an address", nil,
+			[]Sighting{seen(hostMAC, "arp", foreign), seen(otherMAC, "stp", "")},
+			[]Sighting{seen(otherMAC, "ndp", "fe80::2")},
+			[]string{"update mac:" + otherMAC + " aka=fe80::2 l2_source=ndp,stp"}},
+		{"an address moves to a lower MAC", nil,
+			[]Sighting{seen(otherMAC, "arp", foreign)}, []Sighting{seen(hostMAC, "arp", foreign)},
+			[]string{"new mac:" + hostMAC + " l2_only=true l2_source=arp" + notScanned("no_address")}},
+		{"an alias moves to a lower MAC", nil,
+			[]Sighting{seen(otherMAC, "arp", inScope+" "+foreign)}, []Sighting{seen(hostMAC, "arp", foreign)},
+			[]string{"new mac:" + hostMAC + " l2_only=true l2_source=arp" + notScanned("no_address")}},
+		{"a second asset for the MAC does not take the aliases", macless,
+			[]Sighting{seen(hostMAC, "arp", inScope+" "+foreign), seen(hostMAC, "ndp", linkAddr)},
+			[]Sighting{seen(hostMAC, "arp", "192.168.10.21")},
+			[]string{"new mac:" + hostMAC + " ip=192.168.10.21 l2_source=arp,ndp" + notScanned("seen_late")}},
+		{"a second claimant does not take the aliases", macless,
+			[]Sighting{seen(hostMAC, "arp", inScope), seen(hostMAC, "ndp", linkAddr)},
+			[]Sighting{seen(otherMAC, "arp", inScope)}, nil},
+		{"two assets with one MAC, the later one sorts first",
+			[]payload.AssetItem{known("ip:192.168.10.30", "192.168.10.30", hostMAC)},
+			[]Sighting{seen(hostMAC, "arp", inScope), seen(hostMAC, "ndp", linkAddr)},
+			[]Sighting{seen(hostMAC, "arp", foreign)},
+			[]string{"update ip:192.168.10.30 aka=" + foreign}},
 	}
-	if len(in.Assets) != 4 {
-		t.Fatalf("assets = %d, want 4", len(in.Assets))
-	}
-	in.Late = true
-	if c := Merge(tab, in); len(c) != 0 {
-		t.Errorf("late merge without news: %s", show(c[0]))
-	}
-	tab.Add(seen(otherMAC, "ndp", "fe80::2"))
-	c := Merge(tab, in)
-	if want := "update mac:" + otherMAC + " aka=fe80::2 l2_source=ndp,stp"; len(c) != 1 || show(c[0]) != want {
-		t.Errorf("late merge = %v, want %s", c, want)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tab := tableOf(tc.first...)
+			in := MergeInput{Scope: prefixes("192.168.10.0/24"), Assets: tc.assets}
+			in.Assets = apply(in.Assets, Merge(tab, in))
+			in.Late = true
+			if c := Merge(tab, in); len(c) != 0 {
+				t.Errorf("late merge without news: %s", showAll(c))
+			}
+			for _, s := range tc.late {
+				tab.Add(s)
+			}
+			if got := showAll(Merge(tab, in)); got != strings.Join(tc.want, "\n  ") {
+				t.Errorf("late merge\n  %s\nwant\n  %s", got, strings.Join(tc.want, "\n  "))
+			}
+		})
 	}
 }
 
@@ -485,6 +630,7 @@ func TestForeignIPv4(t *testing.T) {
 		seen(hostMAC, "arp", "203.0.113.7"),
 		seen(hostMAC, "arp", "172.20.32.1", probed),
 		seen(hostMAC, "mdns", "172.20.33.1"),
+		seen(hostMAC, "arp", "169.254.3.4"),
 		seen(hostMAC, "ndp", "fd00::1"),
 		seen(hostMAC, "netbios", "", unconfirmed("172.20.34.1")),
 		// Heard on eth0; the answer on eth2 does not make eth2 a place to ask.
@@ -555,6 +701,9 @@ func TestTableBounds(t *testing.T) {
 		if tab.Dropped("eth0") {
 			t.Error("a proxy reports a drop")
 		}
+		if n := len(tab.macs[hostMAC].addrs); n != maxProbedPerMAC {
+			t.Errorf("stored %d answers, want %d", n, maxProbedPerMAC)
+		}
 	})
 	t.Run("names per MAC", func(t *testing.T) {
 		tab := NewTable()
@@ -601,6 +750,15 @@ func TestTableBounds(t *testing.T) {
 	})
 }
 
+func TestSnapshotIsACopy(t *testing.T) {
+	tab := tableOf(seen(hostMAC, "arp", foreign, probed))
+	snap := tab.snapshot()
+	tab.Add(seen(hostMAC, "arp", foreign))
+	if !onlyProbed(snap[hostMAC].addrs[netip.MustParseAddr(foreign)]) {
+		t.Error("a later sighting reaches the snapshot")
+	}
+}
+
 // TestMergeInvariants merges random mixes of sightings: the order they arrive in
 // does not matter, and the assets keep the rules the accumulator relies on.
 func TestMergeInvariants(t *testing.T) {
@@ -614,9 +772,9 @@ func TestMergeInvariants(t *testing.T) {
 		Assets:      []payload.AssetItem{known("mac:"+hostMAC, inScope, hostMAC), known("ip:192.168.10.22", "192.168.10.22", "")},
 		ExcludeMACs: ownSet("00:00:5e:00:53:04"), ExcludePrefixes: prefixes(excludedIP + "/32"),
 	}
-	for round := range 2000 {
+	mix := func(n int) []Sighting {
 		var ss []Sighting
-		for range 1 + r.IntN(8) {
+		for range n {
 			s := seen(macs[r.IntN(len(macs))], sources[r.IntN(len(sources))], ips[r.IntN(len(ips))], on(fmt.Sprintf("eth%d", r.IntN(2))))
 			s.Probed = r.IntN(4) == 0
 			s.VLAN = 20 * (r.IntN(4) / 3)
@@ -629,14 +787,21 @@ func TestMergeInvariants(t *testing.T) {
 			}
 			ss = append(ss, s)
 		}
+		return ss
+	}
+	for round := range 20000 {
+		in, ss := in, mix(1+r.IntN(8))
+		if round%2 == 0 { // the inventory before the sweep found a MAC
+			in.Assets = []payload.AssetItem{known("ip:"+inScope, inScope, ""), known("ip:192.168.10.21", "192.168.10.21", ""), known("z", "192.168.10.22", otherMAC)}
+		}
 		want := Merge(tableOf(ss...), in)
 		r.Shuffle(len(ss), func(i, j int) { ss[i], ss[j] = ss[j], ss[i] })
 		if got := Merge(tableOf(ss...), in); !reflect.DeepEqual(got, want) {
 			t.Fatalf("round %d: the order of the sightings changes the result", round)
 		}
-		ids, primary := map[string]bool{}, map[string]bool{inScope: true, "192.168.10.22": true}
+		ids, primary := map[string]bool{}, map[string]bool{}
 		for _, a := range in.Assets {
-			ids[a.ExternalID] = true
+			ids[a.ExternalID], primary[*a.IPAddress] = true, true
 		}
 		for _, c := range want {
 			text := show(c)
@@ -663,6 +828,37 @@ func TestMergeInvariants(t *testing.T) {
 			}
 			if c.DialAddr != "" && (c.SkipReason != "" || !netip.MustParseAddr(c.DialAddr).Is6()) {
 				t.Fatalf("round %d: dials %s", round, text)
+			}
+		}
+
+		in.Assets, in.Late = apply(in.Assets, want), true
+		tab := tableOf(ss...)
+		if c := Merge(tab, in); len(c) != 0 {
+			t.Fatalf("round %d: a late merge without news says\n  %s\nafter\n  %s\nfrom %+v", round, showAll(c), showAll(want), ss)
+		}
+		extra := mix(1 + r.IntN(4))
+		for _, s := range extra {
+			tab.Add(s)
+		}
+		more := Merge(tab, in)
+		in.Assets = apply(in.Assets, more)
+		if c := Merge(tab, in); len(c) != 0 {
+			t.Fatalf("round %d: a third merge without news says\n  %s\nafter\n  %s\nfrom %+v then %+v", round, showAll(c), showAll(more), ss, extra)
+		}
+		holder := map[string]string{}
+		for _, a := range in.Assets {
+			held := []string{}
+			if a.IPAddress != nil {
+				held = append(held, *a.IPAddress)
+			}
+			for _, al := range a.NetworkAliases {
+				held = append(held, al.Address)
+			}
+			for _, ip := range held {
+				if other, twice := holder[ip]; twice && !strings.HasPrefix(ip, "fe80:") {
+					t.Fatalf("round %d: %s is on %s and %s", round, ip, other, a.ExternalID)
+				}
+				holder[ip] = a.ExternalID
 			}
 		}
 	}
