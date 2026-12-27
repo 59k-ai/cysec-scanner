@@ -274,7 +274,7 @@ func TestRunClearsNotScanned(t *testing.T) {
 	}{
 		{name: "open port", noted: true, open: true, wantNotified: 1},
 		{name: "no open port", noted: true, wantNotified: 1},
-		{name: "cancelled", noted: true, cancel: true, wantNote: true},
+		{name: "cancelled", noted: true, cancel: true, wantNote: true, wantNotified: 1},
 		{name: "cancelled with an open port", noted: true, open: true, cancel: true, wantNote: true, wantNotified: 1},
 		{name: "no note, no open port"},
 	} {

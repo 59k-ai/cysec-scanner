@@ -102,6 +102,9 @@ func DefaultStages() []Stage {
 	}
 }
 
+// portStage is the position of the port stage among the default stages.
+const portStage = 1
+
 // namedStage pairs a stage body with the agent name used for its progress event.
 type namedStage struct {
 	name string
@@ -128,7 +131,9 @@ type namedStage struct {
 // scan_status "cancelled" TOGETHER with the context error, so callers that check
 // err first (and exit non-zero) are unaffected while callers that want partial
 // results can keep them. Any other stage error returns the zero payload and the
-// error; a completed run leaves scan_status null. The signature is locked.
+// error; a completed run leaves scan_status null. An asset whose port scan was
+// cut off, or never started, carries port_scan and port_scan_reason in its
+// classification evidence. The signature is locked.
 //
 // Scope guard (external review F4): before anything else Run calls CheckScope
 // and returns the zero payload and a *ScopeError (errors.Is ErrScopeNotPrivate)
@@ -220,11 +225,13 @@ func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, e
 
 	em.lifecycle(progress.PhaseStart, nil, 0)
 	var runErr error
-	for _, ns := range stages {
+	portStarted := false
+	for i, ns := range stages {
 		if err := ctx.Err(); err != nil {
 			runErr = err
 			break
 		}
+		portStarted = portStarted || i == portStage
 		name := ns.name
 		em.lifecycle(progress.AgentStart, &name, 0)
 		if err := ns.run(ctx); err != nil {
@@ -237,6 +244,10 @@ func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, e
 		if cfg.DetailedEvents {
 			em.lifecycle(progress.AgentDone, &name, len(st.Assets()))
 		}
+	}
+	if isCancel(runErr) && !portStarted {
+		// The partial payload lists hosts nobody scanned; say so on each of them.
+		portscan.MarkUnreached(st)
 	}
 	em.lifecycle(progress.PhaseDone, nil, 0)
 	if cfg.DetailedEvents {

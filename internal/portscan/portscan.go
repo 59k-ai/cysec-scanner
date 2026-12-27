@@ -27,6 +27,7 @@ package portscan
 import (
 	"context"
 	"errors"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -35,6 +36,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"golang.org/x/time/rate"
 
@@ -86,7 +88,9 @@ type workItem struct {
 // port becomes exactly one ServiceItem under its asset, emitted in ascending port
 // order, and a merged classification is written back under the accumulator lock.
 // An asset the stage does not probe (no address, outside the scope, or skipped by
-// its port target) carries the reason in its evidence.
+// its port target) carries the reason in its evidence. When ctx ends the stage
+// early Run still returns nil, and every asset it did not finish is marked
+// port_scan partial or not_scanned.
 func Run(ctx context.Context, st *scanstate.ScanState, caps capabilities.Capabilities, opts Options) error {
 	_ = caps // capabilities reserved for later privileged probe paths
 
@@ -131,6 +135,10 @@ func Run(ctx context.Context, st *scanstate.ScanState, caps capabilities.Capabil
 	for _, it := range items {
 		remaining[it.assetID]++
 	}
+	// totals is the read-only copy; probed counts the probes that completed, which
+	// one cut short by the end of ctx did not (guarded by mu).
+	totals := maps.Clone(remaining)
+	probed := map[string]int{}
 	finalized := map[string]bool{}
 	var done atomic.Int64
 	total := len(items)
@@ -153,8 +161,12 @@ func Run(ctx context.Context, st *scanstate.ScanState, caps capabilities.Capabil
 				return
 			}
 			outcome, banner := probe(ctx, it.host, it.port, opts.Tier)
+			cut := interrupted(ctx)
 			mu.Lock()
 			window.record(outcome)
+			if !cut {
+				probed[it.assetID]++
+			}
 			if outcome == outcomeOpen {
 				openByAsset[it.assetID] = append(openByAsset[it.assetID], openPort{port: it.port, banner: banner})
 			}
@@ -163,12 +175,11 @@ func Run(ctx context.Context, st *scanstate.ScanState, caps capabilities.Capabil
 			adjustRate(opts.Tier, limiter, window)
 			remaining[it.assetID]--
 			var ready []openPort
-			finalizeNow, complete := false, false
+			finalizeNow, completed := false, 0
 			if remaining[it.assetID] == 0 && !finalized[it.assetID] {
 				finalized[it.assetID] = true
 				finalizeNow = true
-				// A probe the cancellation cut short says nothing about its port.
-				complete = ctx.Err() == nil
+				completed = probed[it.assetID]
 				ready = append([]openPort(nil), openByAsset[it.assetID]...)
 			}
 			mu.Unlock()
@@ -176,18 +187,19 @@ func Run(ctx context.Context, st *scanstate.ScanState, caps capabilities.Capabil
 			// Observer-facing calls happen outside mu (T-13-19): finalizeAsset
 			// enters the accumulator lock and notifies the observer.
 			if finalizeNow {
-				finalizeAsset(st, it.assetID, ready, complete)
+				finalizeAsset(st, it.assetID, ready, completed, totals[it.assetID])
 			}
 			st.ReportProgress("port", int(done.Add(1)), total)
 		}(it)
 	}
 	wg.Wait()
 
-	// Anything not finalized live (cancellation left items unrun) is committed
-	// with what was gathered, in deterministic order, exactly once — the partial
-	// payload keeps its port data.
+	// Anything not finalized live (the stage was cut off with items unrun) is
+	// committed with what was gathered, in deterministic order, exactly once — the
+	// partial payload keeps its port data. That includes assets with no open port
+	// and assets never reached: they must not read as scanned.
 	var pending []string
-	for id := range openByAsset {
+	for id := range totals {
 		if !finalized[id] {
 			pending = append(pending, id)
 		}
@@ -195,7 +207,7 @@ func Run(ctx context.Context, st *scanstate.ScanState, caps capabilities.Capabil
 	sort.Strings(pending)
 	for _, id := range pending {
 		finalized[id] = true
-		finalizeAsset(st, id, openByAsset[id], false)
+		finalizeAsset(st, id, openByAsset[id], probed[id], totals[id])
 	}
 	return nil
 }
@@ -242,27 +254,69 @@ func target(st *scanstate.ScanState, a payload.AssetItem, inScope func(netip.Add
 // markNotScanned records on the asset that the stage left it out, and why.
 func markNotScanned(st *scanstate.ScanState, externalID, reason string) {
 	st.UpdateAsset(externalID, func(a *payload.AssetItem) {
-		c := scanstate.CopyClassification(a.Classification)
-		if c == nil {
-			c = &payload.ClassificationEvidence{AssetType: assetTypeUnknown, SecurityFlags: []string{}}
-			if a.AssetType != "" {
-				c.AssetType = a.AssetType
-			}
-		}
-		if c.Evidence == nil {
-			c.Evidence = map[string]string{}
-		}
-		c.Evidence[payload.EvidencePortScan] = payload.PortScanNotScanned
-		c.Evidence[payload.EvidencePortScanReason] = reason
-		a.Classification = c
+		setGap(a, payload.PortScanNotScanned, reason)
 	})
 }
 
+// MarkUnreached records on every asset without a port_scan note that it was not
+// scanned. It is for a run that was interrupted before the port stage started:
+// an asset without the note reads as scanned.
+func MarkUnreached(st *scanstate.ScanState) {
+	for _, a := range st.Assets() {
+		_, _ = st.UpdateAssetBanners(a.ExternalID, func(a *payload.AssetItem, _ map[int]string) error {
+			if gapStatus(a) != "" {
+				return errUnchanged
+			}
+			setInterrupted(a, false)
+			return nil
+		})
+	}
+}
+
+// gapStatus returns the asset's port_scan value, "" when it has none.
+func gapStatus(a *payload.AssetItem) string {
+	if a.Classification == nil {
+		return ""
+	}
+	return a.Classification.Evidence[payload.EvidencePortScan]
+}
+
+// setInterrupted notes that the scan of a was cut off. reached says that at
+// least one of its ports was probed. Ports or a partial scan recorded earlier
+// also make it partial: "not scanned" next to a list of services would be wrong.
+func setInterrupted(a *payload.AssetItem, reached bool) {
+	status := payload.PortScanNotScanned
+	if reached || gapStatus(a) == payload.PortScanPartial || len(a.Services) > 0 {
+		status = payload.PortScanPartial
+	}
+	setGap(a, status, payload.PortScanReasonFailed)
+}
+
+// setGap writes the port_scan note, creating the classification if needed. It
+// replaces the classification, because snapshots share it.
+func setGap(a *payload.AssetItem, status, reason string) {
+	c := scanstate.CopyClassification(a.Classification)
+	if c == nil {
+		c = &payload.ClassificationEvidence{AssetType: assetTypeUnknown, SecurityFlags: []string{}}
+		if a.AssetType != "" {
+			c.AssetType = a.AssetType
+		}
+	}
+	if c.Evidence == nil {
+		c.Evidence = map[string]string{}
+	}
+	c.Evidence[payload.EvidencePortScan] = status
+	c.Evidence[payload.EvidencePortScanReason] = reason
+	a.Classification = c
+}
+
 // finalizeAsset hands one asset's open ports, as probed by this stage, to the
-// shared merge (see mergeOpenPorts). complete says that every port was probed; it
-// ends a port_scan gap an earlier stage or run of this stage noted. Without an
-// open port or such a note nothing changes and the observer hears nothing.
-func finalizeAsset(st *scanstate.ScanState, externalID string, ports []openPort, complete bool) {
+// shared merge (see mergeOpenPorts) and settles its port_scan note. probed and
+// total count its probes: when all of them completed, a note left by an earlier
+// stage or run is removed; otherwise the scan was cut off and the note says so.
+// A completed asset without an open port or a note does not change, and the
+// observer hears nothing.
+func finalizeAsset(st *scanstate.ScanState, externalID string, ports []openPort, probed, total int) {
 	found := make([]Found, 0, len(ports))
 	for _, op := range ports {
 		found = append(found, Found{
@@ -271,23 +325,34 @@ func finalizeAsset(st *scanstate.ScanState, externalID string, ports []openPort,
 		})
 	}
 	_, _ = st.UpdateAssetBanners(externalID, func(a *payload.AssetItem, banners map[int]string) error {
-		noted := false
-		if complete && a.Classification != nil {
-			_, noted = a.Classification.Evidence[payload.EvidencePortScan]
-		}
-		if len(found) == 0 && !noted {
+		complete := probed == total
+		noted := gapStatus(a) != ""
+		if complete && len(found) == 0 && !noted {
 			return errUnchanged
 		}
 		if len(found) > 0 {
 			mergeOpenPorts(a, banners, found)
 		}
-		if noted {
+		switch {
+		case !complete:
+			setInterrupted(a, probed > 0 || len(found) > 0)
+		case noted:
 			a.Classification = scanstate.CopyClassification(a.Classification)
 			delete(a.Classification.Evidence, payload.EvidencePortScan)
 			delete(a.Classification.Evidence, payload.EvidencePortScanReason)
 		}
 		return nil
 	})
+}
+
+// interrupted reports whether ctx has ended. The deadline is compared too,
+// because a dial can hit it a moment before the context reports it.
+func interrupted(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	deadline, ok := ctx.Deadline()
+	return ok && !time.Now().Before(deadline)
 }
 
 // errUnchanged tells the accumulator that an update changed nothing.

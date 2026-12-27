@@ -318,3 +318,166 @@ func TestWorkerPoolBound(t *testing.T) {
 		t.Fatal("no probes ran — the test did not exercise the pool")
 	}
 }
+
+// oneWorker probes the work items strictly one after another, so a test decides
+// exactly which probe an interruption hits.
+var oneWorker = Tier{PPS: 1e9, Burst: 100000, Workers: 1, BackoffWindow: 500}
+
+// gapOf returns the port_scan evidence of one asset as "status/reason", or "".
+func gapOf(t *testing.T, st *scanstate.ScanState, id string) string {
+	t.Helper()
+	for _, a := range st.Assets() {
+		if a.ExternalID != id {
+			continue
+		}
+		ev := existingEvidence(&a)
+		status, ok := ev["port_scan"]
+		reason, hasReason := ev["port_scan_reason"]
+		if ok != hasReason {
+			t.Fatalf("%s: port_scan and its reason must come together: %v", id, ev)
+		}
+		if !ok {
+			return ""
+		}
+		return status + "/" + reason
+	}
+	t.Fatalf("no asset %s", id)
+	return ""
+}
+
+// TestInterruptedRunMarksGaps cuts the stage in the second probe of the second
+// asset: the first asset was completed, the second partly probed, the third never
+// reached. Absent evidence means "scanned", so the last two must say otherwise.
+func TestInterruptedRunMarksGaps(t *testing.T) {
+	const a, b, c, skipped = "ip:192.0.2.1", "ip:192.0.2.2", "ip:192.0.2.3", "ip:192.0.2.4"
+	for _, tc := range []struct {
+		name      string
+		open      map[int]bool // ports answering open; the rest refuse
+		cut       probeOutcome // what the interrupted probe returns
+		services  int          // services recorded on the partly probed asset
+		note      string       // earlier not_scanned reason on every asset
+		wantReach string       // never-reached asset
+	}{
+		{name: "with an open port", open: map[int]bool{22: true}, cut: outcomeError, services: 1, wantReach: "not_scanned/failed"},
+		{name: "without an open port", cut: outcomeTimeout, wantReach: "not_scanned/failed"},
+		{name: "open port found while being cut", cut: outcomeOpen, services: 1, wantReach: "not_scanned/failed"},
+		{name: "earlier note", cut: outcomeError, note: "not_due", wantReach: "not_scanned/failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			swapProbe(t, func(_ context.Context, host string, port int, _ Tier) (probeOutcome, bannerResult) {
+				if host == "192.0.2.3" {
+					t.Error("an asset was probed after the interruption")
+				}
+				if host == "192.0.2.2" && port == 80 {
+					cancel()
+					return tc.cut, bannerResult{}
+				}
+				if tc.open[port] {
+					return outcomeOpen, bannerResult{}
+				}
+				return outcomeRefused, bannerResult{}
+			})
+			st := scanstate.New("full", "engine/test")
+			for _, ip := range []string{"192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"} {
+				seedAsset(st, ip)
+				if tc.note != "" {
+					markNotScanned(st, "ip:"+ip, tc.note)
+				}
+			}
+			st.SetPortTarget(skipped, "", "foreign_range")
+			if err := Run(ctx, st, capabilities.Capabilities{}, Options{Tier: oneWorker, Ports: []int{22, 80, 443}}); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			for id, want := range map[string]string{
+				a: "", b: "partial/failed", c: tc.wantReach, skipped: "not_scanned/foreign_range",
+			} {
+				if got := gapOf(t, st, id); got != want {
+					t.Errorf("%s: port_scan = %q, want %q", id, got, want)
+				}
+			}
+			if got := len(st.Assets()[1].Services); got != tc.services {
+				t.Errorf("partly probed asset has %d services, want %d", got, tc.services)
+			}
+			if st.Assets()[2].Classification.Evidence["l2_segment"] != "routed" {
+				t.Error("the marker replaced other evidence")
+			}
+		})
+	}
+}
+
+// TestInterruptedInLastProbe: every item ran, but the last one was cut short, so
+// its port is unknown and the asset is not complete.
+func TestInterruptedInLastProbe(t *testing.T) {
+	for _, tc := range []struct {
+		ports []int
+		want  string
+	}{{[]int{22, 80}, "partial/failed"}, {[]int{80}, "not_scanned/failed"}} {
+		ctx, cancel := context.WithCancel(context.Background())
+		swapProbe(t, func(_ context.Context, _ string, port int, _ Tier) (probeOutcome, bannerResult) {
+			if port == 80 {
+				cancel()
+				return outcomeError, bannerResult{}
+			}
+			return outcomeRefused, bannerResult{}
+		})
+		st := scanstate.New("full", "engine/test")
+		seedAsset(st, "192.0.2.1")
+		if err := Run(ctx, st, capabilities.Capabilities{}, Options{Tier: oneWorker, Ports: tc.ports}); err != nil {
+			t.Fatal(err)
+		}
+		if got := gapOf(t, st, "ip:192.0.2.1"); got != tc.want {
+			t.Errorf("ports %v: port_scan = %q, want %q", tc.ports, got, tc.want)
+		}
+		cancel()
+	}
+}
+
+// TestRateLimiterEndsRunEarly: the limiter refuses a wait that would pass the
+// deadline, which ends the stage while the context is still alive.
+func TestRateLimiterEndsRunEarly(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+	defer cancel()
+	swapProbe(t, openOn(22))
+	tier := oneWorker
+	tier.PPS, tier.Burst = 1e-6, 1
+	st := scanstate.New("full", "engine/test")
+	seedAsset(st, "192.0.2.1")
+	seedAsset(st, "192.0.2.2")
+	if err := Run(ctx, st, capabilities.Capabilities{}, Options{Tier: tier, Ports: []int{22, 80}}); err != nil {
+		t.Fatal(err)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("precondition: the context must still be alive")
+	}
+	if got := gapOf(t, st, "ip:192.0.2.1"); got != "partial/failed" {
+		t.Errorf("partly probed: port_scan = %q", got)
+	}
+	if got := gapOf(t, st, "ip:192.0.2.2"); got != "not_scanned/failed" {
+		t.Errorf("never reached: port_scan = %q", got)
+	}
+}
+
+// TestInterruptedSecondRunKeepsEarlierResult: ports from an earlier scan stay
+// recorded, so a second scan cut before its first probe leaves "partial".
+func TestInterruptedSecondRunKeepsEarlierResult(t *testing.T) {
+	swapProbe(t, openOn(22))
+	st := scanstate.New("full", "engine/test")
+	seedAsset(st, "192.0.2.1")
+	opts := Options{Tier: oneWorker, Ports: []int{22}}
+	if err := Run(context.Background(), st, capabilities.Capabilities{}, opts); err != nil {
+		t.Fatal(err)
+	}
+	if got := gapOf(t, st, "ip:192.0.2.1"); got != "" {
+		t.Fatalf("completed run: port_scan = %q", got)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := Run(ctx, st, capabilities.Capabilities{}, opts); err != nil {
+		t.Fatal(err)
+	}
+	if got := gapOf(t, st, "ip:192.0.2.1"); got != "partial/failed" {
+		t.Errorf("port_scan = %q, want partial/failed", got)
+	}
+}

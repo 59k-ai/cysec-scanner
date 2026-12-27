@@ -33,7 +33,7 @@ const (
 	PortScanReasonSeenLate = "seen_late"
 	// PortScanReasonNotDue: the port scan was not due in this run.
 	PortScanReasonNotDue = "not_due"
-	// PortScanReasonFailed: the port scan ran and failed.
+	// PortScanReasonFailed: the port scan failed or was interrupted.
 	PortScanReasonFailed = "failed"
 	// PortScanReasonHostTimeout: the per-host time limit ran out.
 	PortScanReasonHostTimeout = "host_timeout"

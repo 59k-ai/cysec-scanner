@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -651,5 +652,127 @@ func TestFallbackIsReported(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// gap returns the port_scan evidence of a as "status/reason", or "".
+func gap(a payload.AssetItem) string {
+	if a.Classification == nil || a.Classification.Evidence["port_scan"] == "" {
+		return ""
+	}
+	return a.Classification.Evidence["port_scan"] + "/" + a.Classification.Evidence["port_scan_reason"]
+}
+
+// TestReplacementTimeoutMarksGaps: a replacement may run the built-in port stage
+// under its own limit. The run then ends without an error and without a scan
+// status, so the assets themselves must say what was not probed. The limit hits
+// right after the first real probe, driven by the stage's own progress event.
+func TestReplacementTimeoutMarksGaps(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	open := ln.Addr().(*net.TCPAddr).Port
+	realPort := portRun
+	countBuiltins(t)
+
+	cut := func() {}
+	pl, err := Run(context.Background(), Config{
+		CIDRs:          []string{"127.0.0.0/30"},
+		DetailedEvents: true,
+		Replace: StageReplacements{
+			Discovery: func(_ context.Context, sc *ScanContext) error {
+				mustAdd(t, sc, host("a", "127.0.0.1"))
+				mustAdd(t, sc, host("b", "127.0.0.2"))
+				return nil
+			},
+			Port: func(ctx context.Context, sc *ScanContext) error {
+				own, cancel := context.WithCancel(ctx)
+				defer cancel()
+				cut = cancel
+				tier := portscan.ResolveTier("")
+				tier.Workers = 1
+				return realPort(own, sc.st, sc.Capabilities, portscan.Options{Tier: tier, Ports: []int{open, 1}, InScope: sc.inScope})
+			},
+		},
+	}, func(ev progress.Event) {
+		if ev.Kind == progress.StageProgress && *ev.Agent == "port" {
+			cut()
+		}
+	})
+	if err != nil || pl.ScanStatus != nil {
+		t.Fatalf("Run = %v, scan_status %v, want a run that looks complete", err, pl.ScanStatus)
+	}
+	if got := servicePorts(pl.Assets[0]); !reflect.DeepEqual(got, []int{open}) {
+		t.Errorf("services = %v, want %d", got, open)
+	}
+	if got := gap(pl.Assets[0]); got != "partial/failed" {
+		t.Errorf("partly probed: port_scan = %q", got)
+	}
+	if got := gap(pl.Assets[1]); got != "not_scanned/failed" {
+		t.Errorf("never reached: port_scan = %q", got)
+	}
+}
+
+// TestCancelBeforePortStageMarksGaps: a run cancelled during discovery never
+// starts the port stage, built-in or replaced, so no recorded asset was scanned.
+func TestCancelBeforePortStageMarksGaps(t *testing.T) {
+	for _, returnsErr := range []bool{false, true} {
+		calls := countBuiltins(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		pl, err := Run(ctx, Config{
+			CIDRs: []string{"10.0.0.0/24"},
+			Replace: StageReplacements{Discovery: func(ctx context.Context, sc *ScanContext) error {
+				mustAdd(t, sc, host("a", "10.0.0.5"))
+				noted := host("b", "10.0.0.6")
+				noted.Classification = &payload.ClassificationEvidence{
+					Evidence: map[string]string{"port_scan": "not_scanned", "port_scan_reason": "not_due"}}
+				mustAdd(t, sc, noted)
+				cancel()
+				if returnsErr {
+					return ctx.Err()
+				}
+				return nil
+			}},
+		}, nil)
+		if !errors.Is(err, context.Canceled) || calls.port != 0 {
+			t.Fatalf("Run = %v, port stage calls %d", err, calls.port)
+		}
+		if got := gap(pl.Assets[0]); got != "not_scanned/failed" {
+			t.Errorf("port_scan = %q, want not_scanned/failed", got)
+		}
+		if got := gap(pl.Assets[1]); got != "not_scanned/not_due" {
+			t.Errorf("an asset with its own reason: port_scan = %q", got)
+		}
+	}
+}
+
+// TestCompletedRunHasNoGapMarker: a run that is not interrupted writes no key,
+// also when it is cancelled only after the port stage.
+func TestCompletedRunHasNoGapMarker(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		countBuiltins(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		pl, _ := Run(ctx, Config{
+			CIDRs: []string{"10.0.0.0/24"},
+			Replace: StageReplacements{
+				Discovery: func(_ context.Context, sc *ScanContext) error {
+					mustAdd(t, sc, host("a", "10.0.0.5"))
+					return nil
+				},
+				Fingerprint: func(context.Context, *ScanContext) error {
+					if late {
+						cancel()
+					}
+					return nil
+				},
+			},
+			ExtraStages: []Stage{func(context.Context, *ScanContext) error { return nil }},
+		}, nil)
+		cancel()
+		if len(pl.Assets) != 1 || gap(pl.Assets[0]) != "" {
+			t.Errorf("late cancel %t: assets %+v carry a gap marker", late, pl.Assets)
+		}
 	}
 }

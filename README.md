@@ -97,7 +97,8 @@ one of them, so 10.0.0.0/7 is refused.
   (`ScanContext.RecordOpenPorts`). The scope check runs first in every case,
   and the built-in port stage checks each address again before it connects. An
   asset it leaves out carries `port_scan: not_scanned` and a `port_scan_reason`
-  in its classification evidence.
+  in its classification evidence. If the port scan is interrupted, assets it did
+  not finish carry `port_scan: partial` or `not_scanned` with reason `failed`.
 
 ## Downloads
 
