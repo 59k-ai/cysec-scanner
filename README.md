@@ -38,7 +38,14 @@ sudo cysec-scanner --cidr 192.168.1.0/24 --payload-out scan.json
 
 The engine stays read-only under `sudo`: it only reads the cache the kernel
 already holds (in-process `sysctl`, falling back to `arp -an`) and opens no
-listening socket.
+socket that accepts connections.
+
+That is true on every platform. The one socket that receives traffic nobody
+asked for belongs to L2 discovery on Linux, which is off unless the
+configuration explicitly turns it on. It is a packet socket that takes in
+broadcast and multicast frames of a fixed list of discovery protocols (such as
+ARP, DHCP, neighbour discovery, mDNS and LLDP). It has no port, does not use
+promiscuous mode, and no frame is stored or logged.
 
 Without administrator rights, two other sources still apply:
 

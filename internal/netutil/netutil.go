@@ -44,6 +44,7 @@ func isOverlayName(name string) bool {
 // fixtures instead of the host's real interfaces.
 type ifaceView struct {
 	name  string
+	index int
 	flags net.Flags
 	addrs []*net.IPNet
 	hw    net.HardwareAddr // the link's hardware address (nil for tunnels, loopback)
@@ -125,7 +126,7 @@ func hostIfaceViews() ([]ifaceView, error) {
 				nets = append(nets, ipnet)
 			}
 		}
-		views = append(views, ifaceView{name: ifc.Name, flags: ifc.Flags, addrs: nets, hw: ifc.HardwareAddr})
+		views = append(views, ifaceView{name: ifc.Name, index: ifc.Index, flags: ifc.Flags, addrs: nets, hw: ifc.HardwareAddr})
 	}
 	return views, nil
 }
@@ -138,13 +139,7 @@ func localLANInterfacesFrom(views []ifaceView) []LANNetwork {
 	seen := map[LANNetwork]struct{}{}
 	var out []LANNetwork
 	for _, v := range views {
-		if v.flags&net.FlagLoopback != 0 || v.flags&net.FlagUp == 0 {
-			continue
-		}
-		if v.flags&net.FlagPointToPoint != 0 {
-			continue
-		}
-		if isOverlayName(v.name) {
+		if !v.physical() {
 			continue
 		}
 		for _, ipnet := range v.addrs {
@@ -170,6 +165,50 @@ func localLANInterfacesFrom(views []ifaceView) []LANNetwork {
 		}
 		return out[i].Interface < out[j].Interface
 	})
+	return out
+}
+
+// physical reports whether the interface is up and not a loopback,
+// point-to-point or overlay link.
+func (v ifaceView) physical() bool {
+	return v.flags&net.FlagUp != 0 && v.flags&(net.FlagLoopback|net.FlagPointToPoint) == 0 && !isOverlayName(v.name)
+}
+
+// Interface is a network interface of this host.
+type Interface struct {
+	Name  string
+	Index int
+	MAC   net.HardwareAddr
+	Addrs []netip.Prefix // the interface's own addresses, each with its prefix length
+}
+
+// PhysicalInterfaces returns the interfaces that are up and not a loopback,
+// point-to-point or overlay link, with or without an IP address, by name. VLAN
+// interfaces are among them.
+func PhysicalInterfaces() ([]Interface, error) {
+	views, err := listIfaceViews()
+	if err != nil {
+		return nil, err
+	}
+	return physicalInterfacesFrom(views), nil
+}
+
+func physicalInterfacesFrom(views []ifaceView) []Interface {
+	var out []Interface
+	for _, v := range views {
+		if !v.physical() {
+			continue
+		}
+		i := Interface{Name: v.name, Index: v.index, MAC: v.hw}
+		for _, n := range v.addrs {
+			if a, ok := netip.AddrFromSlice(n.IP); ok {
+				bits, _ := n.Mask.Size()
+				i.Addrs = append(i.Addrs, netip.PrefixFrom(a.Unmap(), bits))
+			}
+		}
+		out = append(out, i)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
 

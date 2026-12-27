@@ -183,8 +183,8 @@ jobs:
           echo "LEAKGUARD_CLEAN"
 
   # Gate 6 — ENG-04 no-inbound-socket grep (LIB-04 / LIB-06, threat T-9-10).
-  # The read-only engine must open NO inbound/listening socket under any stage
-  # ordering. The gate greps every shipped non-test Go source (git ls-files
+  # The read-only engine must open NO socket that accepts connections under any
+  # stage ordering. The gate greps every shipped non-test Go source (git ls-files
   # '*.go' minus *_test.go and minus the out-of-module tests/consumer tree) for
   # EVERY listener constructor form — net.Listen(/ListenTCP/ListenUDP/
   # ListenIP/ListenPacket/ListenUnix/ListenMulticastUDP/FileListener/
@@ -208,6 +208,9 @@ jobs:
   #     itself never links the ipc package (Gate 6b below).
   #   - ipc.Listen( in tools/ipc-refhost/main.go: the reference host the
   #     client tests run against.
+  #   - unix.Bind( in internal/l2/listen_linux.go: the packet socket of L2
+  #     discovery. It receives broadcast and multicast frames, has no port and
+  #     accepts no connection, and is opened only by explicit configuration.
   # The pattern and allowlist live in tests/ci/eng04.sh so the local negative
   # controls (tests/ci/ipc_gates_test.sh) exercise the same text. Any hit NOT
   # on the allowlist reddens the job, and so does a pinned site that vanished

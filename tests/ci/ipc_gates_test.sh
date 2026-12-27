@@ -7,7 +7,9 @@
 # path that only ends in a pinned path, a pinned site quoted in a comment, a
 # second call in a pinned file, a raw listen wrapper, an aliased import, an
 # HTTP server value's ListenAndServe, a raw bind, a TLS listener, a test
-# server, an aliased crypto/tls import) reddens the gate.
+# server, an aliased crypto/tls import, a second bind in the file of the packet
+# socket, a bind in another file of that package, that bind removed) reddens the
+# gate.
 #
 # Usage: bash tests/ci/ipc_gates_test.sh   (from anywhere inside the repo)
 set -u
@@ -152,6 +154,30 @@ O=$(copy_tree o)
 printf 'package discovery\n\nimport t "crypto/tls"\n\nvar _ = t.VersionTLS13\n' > "$O/internal/discovery/zz_negative_control.go"
 index_tree "$O"
 expect_fail O eng04_scan "$O"
+
+# P: a second bind(2) in the file that holds the pinned packet socket.
+P=$(copy_tree p)
+printf '\n// _ = unix.Bind(fd, &unix.SockaddrInet4{Port: 9})\n' >> "$P/internal/l2/listen_linux.go"
+index_tree "$P"
+expect_fail P eng04_scan "$P"
+
+# Q: a bind(2) elsewhere in the same package.
+Q=$(copy_tree q)
+printf '\n// _ = unix.Bind(fd, sa)\n' >> "$Q/internal/l2/neighbour_linux.go"
+index_tree "$Q"
+expect_fail Q eng04_scan "$Q"
+
+# R: the same file, but the syscall form of bind(2).
+R=$(copy_tree r)
+printf '\n// _ = syscall.Bind(fd, sa)\n' >> "$R/internal/l2/listen_linux.go"
+index_tree "$R"
+expect_fail R eng04_scan "$R"
+
+# S: the packet socket is gone, so its allowlist entry is stale.
+S=$(copy_tree s)
+rm -f "$S/internal/l2/listen_linux.go"
+index_tree "$S"
+expect_fail S eng04_targets_exist "$S"
 
 if [ "$FAILED" -ne 0 ]; then
 	echo "IPC_GATES_TEST_FAILED"

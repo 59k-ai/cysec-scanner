@@ -44,12 +44,17 @@ ENG04_ALIAS_PATTERN='^[^:]+:[0-9]+:[[:space:]]*(import[[:space:]]+)?([A-Za-z][A-
 #     (ipc_import_graph below).
 #   - ipc.Listen( in tools/ipc-refhost/main.go: the reference host used by the
 #     client tests, the only caller of the public constructor in this repo.
+#   - unix.Bind( in internal/l2/listen_linux.go: the packet socket of L2
+#     discovery, bound to one interface. It receives broadcast and multicast
+#     frames of the discovery protocols, has no port and accepts no connection,
+#     and is opened only if the configuration explicitly asks for it.
 ENG04_ALLOWLIST=(
 	'^internal/capabilities/capabilities\.go:[0-9]+:.*icmp\.ListenPacket'
 	'^internal/netutil/mdns\.go:[0-9]+:.*net\.ListenUDP'
 	'^ipc/listen_unix\.go:[0-9]+:.*net\.ListenUnix\("unix"'
 	'^ipc/listen_windows\.go:[0-9]+:.*winio\.ListenPipe'
 	'^tools/ipc-refhost/main\.go:[0-9]+:.*ipc\.Listen\('
+	'^internal/l2/listen_linux\.go:[0-9]+:.*unix\.Bind\('
 )
 
 ENG04_IPC_PKG='github.com/59k-ai/cysec-scanner/ipc'
