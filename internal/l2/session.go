@@ -6,6 +6,7 @@ package l2
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"math/rand/v2"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/59k-ai/cysec-scanner/internal/netutil"
@@ -177,6 +179,24 @@ func hostSystem() system {
 	return system{host: readHost, open: openLink, neighbours: readNeighbours, pace: &processPace, reduced: runtime.GOOS != "linux"}
 }
 
+// nearbyOnly reports a macOS interface for direct wireless links to devices
+// nearby.
+func nearbyOnly(name string) bool {
+	return strings.HasPrefix(name, "awdl") || strings.HasPrefix(name, "llw") || strings.HasPrefix(name, "nan")
+}
+
+// wsaEACCES is how Windows refuses a socket; Go does not take it for a
+// permission error.
+const wsaEACCES = syscall.Errno(10013)
+
+// socketError makes a refused socket an fs.ErrPermission.
+func socketError(err error) error {
+	if errors.Is(err, wsaEACCES) {
+		return fmt.Errorf("%w: %w", fs.ErrPermission, err)
+	}
+	return err
+}
+
 func readHost() (hostView, error) {
 	h := hostView{macs: map[string]bool{}, addrs: map[netip.Addr]bool{}}
 	var err error
@@ -185,9 +205,7 @@ func readHost() (hostView, error) {
 	}
 	if runtime.GOOS == "darwin" {
 		// Apple's direct wireless links reach devices nearby, not this segment.
-		h.links = slices.DeleteFunc(h.links, func(l netutil.Interface) bool {
-			return strings.HasPrefix(l.Name, "awdl") || strings.HasPrefix(l.Name, "llw")
-		})
+		h.links = slices.DeleteFunc(h.links, func(l netutil.Interface) bool { return nearbyOnly(l.Name) })
 	}
 	all, err := net.Interfaces()
 	if err != nil {
@@ -256,6 +274,7 @@ type port struct {
 
 	failed atomic.Bool // some socket call failed
 	dead   atomic.Bool // the reader has ended
+	gaveUp atomic.Bool // it ended on an error
 
 	// Like the last fields of Session.
 	lost      bool
@@ -324,6 +343,13 @@ func start(ctx context.Context, o Options, t *Table, sys system) *Session {
 		s.readNeighbours()
 		s.probe()
 		s.ended = time.Now()
+		// Once more, for a cable pulled since the last refresh. A carrier that
+		// was gone for less than refreshEvery between two looks is not seen.
+		if host, err := s.sys.host(); err != nil {
+			s.noHost = true
+		} else {
+			s.checkCarrier(host)
+		}
 		for _, p := range s.ports {
 			if p.link != nil {
 				p.lost = p.link.dropped()
@@ -414,6 +440,9 @@ func (s *Session) coverage() []Coverage {
 // table nothing is recorded, also if the echo request went out.
 func (s *Session) reducedCoverage(p *port) (level, reason string) {
 	if s.tableRead.Load() {
+		if p.gaveUp.Load() { // replies were missed
+			return levelPartial, reasonSocket
+		}
 		return levelPartial, reasonPlatform
 	}
 	e, ok := p.link.(echoLink)
@@ -438,6 +467,7 @@ func (s *Session) listen(p *port) {
 			p.failed.Store(true)
 		default:
 			p.failed.Store(true)
+			p.gaveUp.Store(true)
 			return
 		}
 	}

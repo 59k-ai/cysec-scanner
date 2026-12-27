@@ -156,7 +156,12 @@ jobs:
         run: |
           go test -c -o "$RUNNER_TEMP/l2.test" ./internal/l2
           cd internal/l2
-          sudo L2_REQUIRE_SOCKETS=1 "$RUNNER_TEMP/l2.test" -test.v -test.run '^(TestSessionOnRealSockets|TestDropsAreCounted)$'
+          st=0
+          sudo L2_REQUIRE_SOCKETS=1 "$RUNNER_TEMP/l2.test" -test.v -test.run '^(TestSessionOnRealSockets|TestDropsAreCounted)$' > "$RUNNER_TEMP/l2.log" 2>&1 || st=$?
+          cat "$RUNNER_TEMP/l2.log"
+          test "$st" -eq 0
+          # -test.run that matches nothing passes, so look for both tests.
+          bash ../../tests/ci/check_test_log.sh "$RUNNER_TEMP/l2.log" TestSessionOnRealSockets TestDropsAreCounted
 
   # Gate 5 — leak-guard identifier denylist (LIB-04, threat T-9-09).
   # Reddens if ANY private identifier (token list in
@@ -427,6 +432,21 @@ jobs:
           TestPipeFirstInstance TestPipeSDDL TestPipeRejectRemote
           TestPeerWindowsAdmin TestPeerWindowsRestrictedRefused
           TestImpersonationThreadDiscipline TestHostEndToEnd
+
+      - name: go vet ./internal/l2
+        run: go vet ./internal/l2
+
+      - name: go test ./internal/l2 (real neighbour table)
+        run: |
+          st=0
+          go test ./internal/l2 -count=1 -v > l2-test.log 2>&1 || st=$?
+          cat l2-test.log
+          test "$st" -eq 0
+
+      - name: Assert the Windows L2 sentinels passed and no "--- SKIP" line
+        run: >-
+          bash tests/ci/check_test_log.sh l2-test.log
+          TestWindowsNeighbourTable TestWindowsEchoSocket TestReducedSession
 
   # Gate 11 — macOS local-socket leg: the explicit macOS validation of AF_UNIX
   # plus LOCAL_PEERCRED. The unprivileged run proves the path policy, the

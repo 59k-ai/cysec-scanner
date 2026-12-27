@@ -133,6 +133,8 @@ func arpTargets(t *Table, o Options, h hostView) arpPlan {
 	}
 	seen := map[seenRange]map[string]bool{} // the devices in it
 	tagged := map[seenRange]bool{}
+	// By range alone: one seen untagged on any interface counts as swept for
+	// tagged_ranges.
 	untagged := map[netip.Prefix]bool{}
 	for _, c := range claims {
 		if devices[c.MAC] {

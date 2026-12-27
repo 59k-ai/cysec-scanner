@@ -6,10 +6,12 @@
 package l2
 
 import (
+	"errors"
 	"math/rand/v2"
 	"net"
 	"net/netip"
 	"sync"
+	"time"
 
 	"golang.org/x/net/icmp"
 	"golang.org/x/net/ipv6"
@@ -17,16 +19,30 @@ import (
 	"github.com/59k-ai/cysec-scanner/internal/netutil"
 )
 
-// maxReplies bounds the addresses kept of those that answered.
-const maxReplies = 1 << 16
+const (
+	// maxReplies bounds the addresses kept of those that answered.
+	maxReplies = 1 << 16
+	// The reader gives up after maxReadErrors errors in a row, readErrorPause
+	// apart.
+	maxReadErrors  = 10
+	readErrorPause = 100 * time.Millisecond
+)
+
+// echoConn is what an icmpLink needs of its *icmp.PacketConn.
+type echoConn interface {
+	ReadFrom([]byte) (int, net.Addr, error)
+	WriteTo([]byte, net.Addr) (int, error)
+	IPv6PacketConn() *ipv6.PacketConn
+	Close() error
+}
 
 // icmpLink is an ICMPv6 socket for one interface. It has no port and accepts no
 // connection. Only replies to its own echo request are kept, and of those the
 // address alone.
 type icmpLink struct {
 	iface  string
-	conn   *icmp.PacketConn // nil if it could not be opened
-	err    error            // why not
+	conn   echoConn // nil if it could not be opened
+	err    error    // why not
 	id     int
 	closed chan struct{}
 	once   sync.Once
@@ -37,14 +53,25 @@ type icmpLink struct {
 
 // openLink never fails: without the socket the neighbour table is still read.
 func openLink(i netutil.Interface) (link, error) {
-	l := &icmpLink{iface: i.Name, id: rand.IntN(1 << 16), closed: make(chan struct{}), replies: map[netip.Addr]bool{}}
-	l.conn, l.err = icmp.ListenPacket(echoNetwork, "::")
+	l := newICMPLink(i.Name)
+	conn, err := icmp.ListenPacket(echoNetwork, "::")
+	if err != nil {
+		l.err = socketError(err)
+	} else {
+		l.conn = conn // only here, so that a failed one stays a nil interface
+	}
 	return l, nil
+}
+
+func newICMPLink(iface string) *icmpLink {
+	return &icmpLink{iface: iface, id: rand.IntN(1 << 16), closed: make(chan struct{}), replies: map[netip.Addr]bool{}}
 }
 
 func (l *icmpLink) openError() error { return l.err }
 
-// echo leaves the source to the system, which picks the link-local address.
+// echo leaves the source to the system, which picks the link-local address. It
+// leaves the checksum to the system too: on Windows that is still to be
+// confirmed with a capture.
 func (l *icmpLink) echo(netip.Addr) error {
 	if l.conn == nil {
 		return l.err
@@ -75,19 +102,33 @@ func (l *icmpLink) echo(netip.Addr) error {
 	return err
 }
 
-// read takes in the replies until the socket is closed or fails. It returns no
-// frame, as there is none to parse.
+// read takes in the replies until the socket is closed or keeps failing. It
+// returns no frame, as there is none to parse. A datagram larger than buf is an
+// error on Windows: it is gone, and says nothing about the next one.
 func (l *icmpLink) read(buf []byte) (int, int, error) {
 	if l.conn == nil {
 		<-l.closed
 		return 0, 0, net.ErrClosed
 	}
-	for {
+	for failed := 0; ; {
 		n, peer, err := l.conn.ReadFrom(buf)
-		if err != nil {
+		switch {
+		case err == nil:
+			failed = 0
+			l.reply(buf[:n], peer)
+		case errors.Is(err, errOversize):
+		case errors.Is(err, net.ErrClosed):
 			return 0, 0, err
+		default:
+			if failed++; failed == maxReadErrors {
+				return 0, 0, err
+			}
+			select {
+			case <-l.closed:
+				return 0, 0, net.ErrClosed
+			case <-time.After(readErrorPause):
+			}
 		}
-		l.reply(buf[:n], peer)
 	}
 }
 

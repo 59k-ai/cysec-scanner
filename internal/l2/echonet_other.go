@@ -5,5 +5,10 @@
 
 package l2
 
+import "syscall"
+
 // A datagram ICMPv6 socket, which needs no rights.
 const echoNetwork = "udp6"
+
+// errOversize: the datagram was larger than the buffer.
+const errOversize = syscall.EMSGSIZE

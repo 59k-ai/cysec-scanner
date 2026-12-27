@@ -186,7 +186,10 @@ func TestReducedSession(t *testing.T) {
 }
 
 func TestReducedExclusions(t *testing.T) {
-	for _, o := range []Options{{ExcludeMACs: []string{hostMAC}}, {ExcludePrefixes: []netip.Prefix{{}}}} {
+	for _, o := range []Options{
+		{ExcludeMACs: []string{hostMAC}}, {ExcludePrefixes: []netip.Prefix{{}}},
+		{ExcludePrefixes: prefixes("192.168.10.7/32")}, {ExcludePrefixes: prefixes("fe80::7/128")},
+	} {
 		synctest.Test(t, func(t *testing.T) {
 			f := newFakeSystem(eth0())
 			sys, echoes := reducedSystem(f, nil)
@@ -223,4 +226,28 @@ func TestReducedFailures(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A cable pulled after the last refresh still shows in the coverage.
+func TestCarrierLostAtTheEnd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFakeSystem(eth0())
+		s := start(t.Context(), Options{Listen: time.Second}, NewTable(), f.system())
+		time.Sleep(2 * time.Second)
+		down := eth0()
+		down.Running = false
+		f.set(down)
+		wantCoverage(t, s.Stop(), partial("eth0", "no_carrier"))
+	})
+}
+
+func TestReducedReaderStopped(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFakeSystem(eth0())
+		sys, _ := reducedSystem(f, nil)
+		s := start(t.Context(), Options{Listen: time.Second}, NewTable(), sys)
+		f.links["eth0"].in <- errors.New("broken")
+		s.WaitWindow(t.Context())
+		wantCoverage(t, s.Stop(), partial("eth0", "socket_error"))
+	})
 }
