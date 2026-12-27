@@ -226,15 +226,19 @@ func TestIPv6HostIsPortScannedOnZonedAddress(t *testing.T) {
 
 func TestForeignHostIsNeverDialled(t *testing.T) {
 	dials := recordDials(t)
+	const macTagged = "00:11:22:00:00:0e" // in another VLAN with the same addresses as the scope
+	inVLAN := heard(macTagged, "arp", "10.1.0.30")
+	inVLAN.VLAN = 30
 	useL2(t, &fakeL2{},
 		heard(macA, "arp", "192.168.77.10"), heard(macB, "arp", "203.0.113.9"), heard(macC, "stp"),
-		heard("00:11:22:00:00:0d", "arp", "10.1.0.7", "192.168.77.11"))
+		heard("00:11:22:00:00:0d", "arp", "10.1.0.7", "192.168.77.11"), inVLAN)
 	sweep(sweepOne("mac:00:11:22:00:00:0d", "10.1.0.7", "00:11:22:00:00:0d"))
 	pl := mustRun(t, l2Config())
 	wantDials(t, dials(), "10.1.0.7:22")
 	wantNotes(t, byID(t, pl, "mac:"+macA), "not_scanned/foreign_range", "true")
 	wantNotes(t, byID(t, pl, "mac:"+macB), "not_scanned/public_address", "true")
 	wantNotes(t, byID(t, pl, "mac:"+macC), "not_scanned/no_address", "true")
+	wantNotes(t, byID(t, pl, "mac:"+macTagged), "not_scanned/foreign_range", "true")
 	known := byID(t, pl, "mac:00:11:22:00:00:0d")
 	wantNotes(t, known, "", "")
 	if len(known.NetworkAliases) != 1 || known.NetworkAliases[0].Address != "192.168.77.11" {
@@ -396,8 +400,12 @@ func TestListenerIsStoppedOnErrorAndPanic(t *testing.T) {
 // was not scanned. RecordOpenPorts, also without a port, says that it was.
 func TestReplacedPortStageAndIPv6(t *testing.T) {
 	countBuiltins(t)
+	const macTagged = "00:11:22:00:00:10"
+	tagged := heard(macTagged, "arp", "10.1.0.30") // in scope by address, but in another VLAN
+	tagged.VLAN = 30
 	useL2(t, &fakeL2{}, heard(macA, "ndp", "fe80::a"), heard(macB, "ndp", "fe80::b"), heard(macC, "ndp", "fe80::c"),
-		heard("00:11:22:00:00:0d", "arp", "192.168.77.10"), heard("00:11:22:00:00:0e", "ndp", "fe80::e"))
+		heard("00:11:22:00:00:0d", "arp", "192.168.77.10"), heard("00:11:22:00:00:0e", "ndp", "fe80::e"),
+		heard("00:11:22:00:00:0f", "ndp", "fe80::f"), tagged)
 	cfg := l2Config()
 	cfg.Replace.Port = func(_ context.Context, sc *ScanContext) error {
 		if dial, skip := sc.PortTarget("mac:" + macA); dial != "fe80::a%eth0" || skip != "" {
@@ -412,6 +420,13 @@ func TestReplacedPortStageAndIPv6(t *testing.T) {
 		if err := sc.RecordOpenPorts("mac:00:11:22:00:00:0d", openPorts(22)); !errors.Is(err, ErrOutsideScope) {
 			t.Errorf("foreign host: %v", err)
 		}
+		if err := sc.RecordOpenPorts("mac:"+macTagged, openPorts(22)); !errors.Is(err, ErrOutsideScope) {
+			t.Errorf("host in another VLAN: %v", err)
+		}
+		sc.UpdateAsset("mac:00:11:22:00:00:0f", func(a *payload.AssetItem) {
+			a.Classification.Evidence["port_scan"] = "partial"
+			a.Classification.Evidence["port_scan_reason"] = "host_timeout"
+		})
 		sc.UpdateAsset("mac:00:11:22:00:00:0e", func(a *payload.AssetItem) {
 			a.Classification.Evidence["port_scan"] = "not_scanned"
 			a.Classification.Evidence["port_scan_reason"] = "not_due"
@@ -422,6 +437,10 @@ func TestReplacedPortStageAndIPv6(t *testing.T) {
 	wantNotes(t, byID(t, pl, "mac:"+macA), "", "")
 	wantNotes(t, byID(t, pl, "mac:"+macB), "", "")
 	wantNotes(t, byID(t, pl, "mac:"+macC), "not_scanned/failed", "true")
+	wantNotes(t, byID(t, pl, "mac:00:11:22:00:00:0f"), "partial/host_timeout", "")
+	if a := byID(t, pl, "mac:"+macTagged); len(a.Services) != 0 {
+		t.Errorf("ports of another machine: %v", a.Services)
+	}
 	wantNotes(t, byID(t, pl, "mac:00:11:22:00:00:0e"), "not_scanned/not_due", "true")
 }
 
@@ -443,6 +462,7 @@ func TestL2ConfigIsChecked(t *testing.T) {
 	for name, c := range map[string]L2Config{
 		"rate":            {ARPPerSecond: 51},
 		"negative rate":   {ARPPerSecond: -1},
+		"negative listen": {Listen: -time.Second},
 		"public range":    {ExtraRanges: []string{"203.0.113.0/24"}},
 		"mixed range":     {ExtraRanges: []string{"::/64"}},
 		"wide range":      {ExtraRanges: []string{"10.0.0.0/19"}},
@@ -470,7 +490,7 @@ func TestL2ConfigIsChecked(t *testing.T) {
 
 func TestL2OptionsOfTheRun(t *testing.T) {
 	for _, tc := range []struct{ in, want time.Duration }{
-		{0, 120 * time.Second}, {time.Second, 120 * time.Second}, {-1, 120 * time.Second}, {5 * time.Minute, 5 * time.Minute},
+		{0, 120 * time.Second}, {time.Second, 120 * time.Second}, {5 * time.Minute, 5 * time.Minute},
 	} {
 		countBuiltins(t)
 		f := useL2(t, &fakeL2{})
@@ -548,5 +568,39 @@ func TestFloodDoesNotDelayTheResult(t *testing.T) {
 		t.Errorf("err %v, %v after the end", err, took)
 	} else {
 		t.Logf("%d assets, %v after the end", len(pl.Assets), took)
+	}
+}
+
+// TestExcludedDeviceLeavesNoRows: what an inventory stage recorded for a device
+// goes with it, however late it turns out to be an excluded one.
+func TestExcludedDeviceLeavesNoRows(t *testing.T) {
+	countBuiltins(t)
+	f := useL2(t, &fakeL2{})
+	sweep(host("late", "10.1.0.7"), host("learnt", "10.1.0.8"), host("kept", "10.1.0.9"))
+	add := func(sc *ScanContext, id string) {
+		sc.AddSoftwareInventory(payload.SoftwareInventoryItem{AssetExternalID: id})
+		sc.AddMissingKb(payload.MissingKbItem{AssetExternalID: id})
+		sc.AddConfigurationCheck(payload.ConfigurationCheckItem{AssetExternalID: id})
+	}
+	cfg := l2Config()
+	cfg.L2.ExcludeMACs = []string{macA, macB}
+	cfg.ExtraStages = []Stage{func(_ context.Context, sc *ScanContext) error {
+		for _, id := range []string{"late", "learnt", "kept"} {
+			add(sc, id)
+		}
+		sc.UpdateAsset("learnt", func(a *payload.AssetItem) { m := macB; a.MACAddress = &m })
+		add(sc, "learnt")
+		if err := sc.AddAsset(sweepOne("refused", "10.1.0.10", macA)); !errors.Is(err, ErrOutsideScope) {
+			t.Errorf("AddAsset: %v", err)
+		}
+		add(sc, "refused")
+		f.table.Add(heard(macA, "arp", "10.1.0.7"))
+		return nil
+	}}
+	pl := mustRun(t, cfg)
+	wantIDs(t, pl, "kept")
+	if len(pl.SoftwareInventory) != 1 || len(pl.MissingKbs) != 1 || len(pl.ConfigurationChecks) != 1 ||
+		pl.SoftwareInventory[0].AssetExternalID != "kept" || pl.MissingKbs[0].AssetExternalID != "kept" || pl.ConfigurationChecks[0].AssetExternalID != "kept" {
+		t.Errorf("rows left: %v %v %v", pl.SoftwareInventory, pl.MissingKbs, pl.ConfigurationChecks)
 	}
 }

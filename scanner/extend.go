@@ -110,10 +110,10 @@ func (sc *ScanContext) AddAsset(a payload.AssetItem) error {
 		aliases = append(aliases, payload.NetworkAliasItem{Hostname: al.Hostname, Address: ip})
 	}
 	a.NetworkAliases = aliases
-	if sc.st.Excluded(a) {
-		return fmt.Errorf("asset %q: %w: it is excluded", a.ExternalID, ErrOutsideScope)
-	}
 	if !sc.st.AddAssetIfNew(a) {
+		if sc.st.Excluded(a) {
+			return fmt.Errorf("asset %q: %w: it is excluded", a.ExternalID, ErrOutsideScope)
+		}
 		return fmt.Errorf("%w: external id %q or its address", ErrAssetExists, a.ExternalID)
 	}
 	return nil
@@ -159,11 +159,12 @@ func (sc *ScanContext) inScope(addr netip.Addr) bool {
 // empty fields are filled in, and a service identity that names its source
 // replaces one that does not; use UpdateAsset for any other preference.
 //
-// It returns ErrAssetNotFound for an unknown externalID and ErrOutsideScope for
-// an asset whose address is outside Scope or that has no address, unless
-// PortTarget gives an address for it. An error means nothing was recorded. An
-// empty list says that the asset was scanned and has no open port; it changes
-// nothing else. It does not touch
+// It returns ErrAssetNotFound for an unknown externalID. It returns
+// ErrOutsideScope for an asset that PortTarget gives a skip reason for: one
+// without an address, outside Scope, or with an address in Scope that was seen
+// only in another VLAN, where the ports would be those of another machine. An
+// error means nothing was recorded. An empty list says that the asset was scanned
+// and has no open port; it changes nothing else. It does not touch
 // the port_scan evidence keys: the caller knows whether its scan was complete.
 // Banners recorded after the fingerprint stage are classified but no longer
 // matched against its database. Safe for concurrent stages.
@@ -183,8 +184,11 @@ func (sc *ScanContext) RecordOpenPorts(externalID string, ports []OpenPort) erro
 		s.Port = p.Port
 		found = append(found, portscan.Found{Service: s, Banner: p.Banner})
 	}
-	dial, _ := sc.st.PortTarget(externalID)
+	dial, skip := sc.st.PortTarget(externalID)
 	known, err := portscan.Record(sc.st, externalID, found, func(a *payload.AssetItem) error {
+		if skip != "" { // the address may lead to another machine
+			return fmt.Errorf("asset %q: %w: %s", externalID, ErrOutsideScope, skip)
+		}
 		if dial != "" { // this engine saw the host on the link
 			return nil
 		}

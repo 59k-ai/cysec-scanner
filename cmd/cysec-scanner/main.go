@@ -215,7 +215,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	l2Listen := fs.Duration("l2-listen", 0, "with --l2: how long to listen before the port scan, e.g. 5m; at least 120 seconds, which is also the default")
 	var l2Ranges, excludeMACs stringList
 	fs.Var(&l2Ranges, "l2-range", "with --l2: private IPv4 range, /20 or smaller, to send ARP requests to besides those seen on the wire (repeatable)")
-	fs.Var(&excludeMACs, "exclude-mac", "with --l2: MAC address of a device that must be neither port-scanned nor recorded (repeatable); the sweep still reaches its address if that is in the scope")
+	fs.Var(&excludeMACs, "exclude-mac", "with --l2: MAC address of a device to leave out of the port scan and the results (repeatable). The sweep still reaches its address if that is in the scope. If its MAC becomes known only after the port scan, it was already scanned and its events were already sent; its record is removed")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}

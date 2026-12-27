@@ -8,6 +8,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/59k-ai/cysec-scanner/payload"
 )
 
 // TestVLANSeenOnSubInterfaceAndParent: the parent hears a frame with its tag,
@@ -32,6 +34,8 @@ func TestVLANSeenOnSubInterfaceAndParent(t *testing.T) {
 				f.links["eth1"].in <- announce(nthMAC(2), "172.16.30.8")
 				// A tag inside the VLAN does not change which VLAN it is.
 				f.links["eth0.20"].in <- tag(announce(nthMAC(3), "172.16.40.9"), 0x81000005)
+				// But its sender is in the inner network, not on our link.
+				f.links["eth0.20"].in <- tag(announce(nthMAC(4), "172.16.20.9"), 0x81000005)
 				s.WaitWindow(t.Context())
 				s.Stop()
 
@@ -44,6 +48,9 @@ func TestVLANSeenOnSubInterfaceAndParent(t *testing.T) {
 					if c.Asset.Classification == nil || c.Asset.Classification.Evidence[evidenceVLAN] != want {
 						t.Errorf("%s: %+v, want VLAN %q", id, c.Asset.Classification, want)
 					}
+				}
+				if c := got["mac:"+nthMAC(4)]; c.SkipReason != payload.PortScanReasonForeignRange {
+					t.Errorf("host behind an inner tag = %+v", c)
 				}
 				// It is on a link of ours, so it is scanned like any other host.
 				if c := got["mac:"+nthMAC(1)]; c.SkipReason != "" || c.Asset.IPAddress == nil || *c.Asset.IPAddress != "172.16.20.7" {

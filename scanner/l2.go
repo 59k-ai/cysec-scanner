@@ -35,7 +35,7 @@ var ErrL2Config = errors.New("scanner: invalid L2 discovery setting")
 // may belong to another machine once a router is on the way. The exception is an
 // IPv6 host on the same link.
 type L2Config struct {
-	// Listen is how long the run listens before it goes on to the port stage; the
+	// Listen (not negative) is how long the run listens before it goes on to the port stage; the
 	// sweep runs in this time. It goes on listening until the run ends. Anything
 	// under 120 seconds is raised to that: switches announce themselves only once
 	// a minute.
@@ -48,8 +48,10 @@ type L2Config struct {
 	ExtraRanges []string
 	// ExcludePrefixes (addresses or prefixes, IPv4 and IPv6) and ExcludeMACs name
 	// devices that L2 discovery must not probe and the run must not record. What
-	// another stage finds of them is dropped before the port stage. They do not
-	// narrow the sweep: leave the addresses out of Config.CIDRs as well.
+	// another stage finds of them is dropped before the port stage. A device
+	// recognised as excluded only later, for want of its MAC, was already
+	// port-scanned and its events were already sent; its record is removed. They do
+	// not narrow the sweep: leave the addresses out of Config.CIDRs as well.
 	ExcludePrefixes []string
 	ExcludeMACs     []string
 }
@@ -70,6 +72,9 @@ var l2ProgressEvery = time.Second
 // options checks c and returns it in the form internal/l2 takes.
 func (c *L2Config) options() (l2.Options, error) {
 	o := l2.Options{Listen: max(c.Listen, minL2Listen), ARPPerSecond: c.ARPPerSecond, ExcludeMACs: slices.Clone(c.ExcludeMACs)}
+	if c.Listen < 0 {
+		return o, fmt.Errorf("%w: listening time %s is negative", ErrL2Config, c.Listen)
+	}
 	if c.ARPPerSecond < 0 || c.ARPPerSecond > maxL2ARPRate {
 		return o, fmt.Errorf("%w: %d ARP requests per second, the most is %d", ErrL2Config, c.ARPPerSecond, maxL2ARPRate)
 	}
