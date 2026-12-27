@@ -1,0 +1,6 @@
+# Written by hand (RFC 7042 documentation MACs); not a capture.
+# Ethernet: destination, source, type/length
+ff ff ff ff ff ff 00 00 5e 00 53 01 08 06
+# ARP request: who has .1, tell .20
+00 01 08 00 06 04 00 01 00 00 5e 00 53 01 c0 a8
+0a 14 00 00 00 00 00 00 c0 a8 0a 01

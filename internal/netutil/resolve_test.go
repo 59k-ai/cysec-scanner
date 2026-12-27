@@ -23,6 +23,9 @@ func TestSanitizeHostname(t *testing.T) {
 		{"del byte stripped", "ho\x7fst.local", "host.local"},
 		{"all control collapses to empty", "\x01\x02\x03", ""},
 		{"over-long is capped", strings.Repeat("a", 300), strings.Repeat("a", maxHostnameLen)},
+		{"C1 controls stripped", "ho\u0085s\u009bt", "host"},
+		{"format characters stripped", "ho\u202es\u200bt\ufeff", "host"},
+		{"line and paragraph separators stripped", "ho\u2028s\u2029t", "host"},
 		{"plain name untouched", "WORKSTATION", "WORKSTATION"},
 	}
 	for _, c := range cases {

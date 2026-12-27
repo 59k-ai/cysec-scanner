@@ -1,0 +1,9 @@
+# Written by hand (RFC 7042 documentation MACs); not a capture.
+# Ethernet: destination, source, type/length
+33 33 00 00 00 01 00 00 5e 00 53 01 86 dd
+# IPv6 header
+60 00 00 00 00 08 3a 01 fe 80 00 00 00 00 00 00
+02 00 5e ff fe 00 53 01 ff 02 00 00 00 00 00 00
+00 00 00 00 00 00 00 01
+# ICMPv6
+80 00 d0 2e 00 07 00 01
