@@ -10,6 +10,7 @@ package consumer_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -133,5 +134,38 @@ func TestConsumerDrivesRun(t *testing.T) {
 func TestConsumerDefaultStages(t *testing.T) {
 	if got := len(scanner.DefaultStages()); got != 3 {
 		t.Fatalf("scanner.DefaultStages() = %d, want exactly 3", got)
+	}
+}
+
+// TestConsumerReplacesStages proves a separate module can replace every built-in
+// stage, add an asset and have its ports classified, within the approved scope.
+func TestConsumerReplacesStages(t *testing.T) {
+	ip := "10.0.0.5"
+	noop := func(context.Context, *scanner.ScanContext) error { return nil }
+	pl, err := scanner.Run(context.Background(), scanner.Config{
+		CIDRs: []string{"10.0.0.0/24"},
+		Replace: scanner.StageReplacements{
+			Discovery: func(_ context.Context, sc *scanner.ScanContext) error {
+				outside := "10.0.1.5"
+				if err := sc.AddAsset(payload.AssetItem{ExternalID: "x", IPAddress: &outside}); !errors.Is(err, scanner.ErrOutsideScope) {
+					t.Errorf("AddAsset outside %v = %v, want ErrOutsideScope", sc.Scope(), err)
+				}
+				return sc.AddAsset(payload.AssetItem{ExternalID: "ip:" + ip, IPAddress: &ip, AssetType: "unknown"})
+			},
+			Port: func(_ context.Context, sc *scanner.ScanContext) error {
+				return sc.RecordOpenPorts("ip:"+ip, []scanner.OpenPort{{Port: 23}, {Port: 9100}})
+			},
+			Fingerprint: noop,
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("scanner.Run: %v", err)
+	}
+	assertStrictValid(t, pl)
+	if len(pl.Assets) != 1 || pl.Assets[0].AssetType != "printer" || !scanner.IsFragile(pl.Assets[0]) {
+		t.Fatalf("assets = %+v, want one fragile printer", pl.Assets)
+	}
+	if got := pl.Assets[0].Classification.SecurityFlags; len(got) != 1 || got[0] != "23:cleartext-management:high" {
+		t.Errorf("security_flags = %v", got)
 	}
 }

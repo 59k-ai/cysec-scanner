@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"strconv"
 	"strings"
 
@@ -54,6 +55,10 @@ type Config struct {
 	Ports []int
 	// ProbeFragile enables intrusive probing of fragile devices otherwise skipped.
 	ProbeFragile bool
+	// Replace swaps built-in stages for the consumer's own; a nil field keeps the
+	// built-in stage, so the zero value changes nothing. The scope guard runs
+	// first either way.
+	Replace StageReplacements
 	// ExtraStages run AFTER the three built-in default stages, in declared slice
 	// order (D-06). The built-in defaults always run first.
 	ExtraStages []Stage
@@ -85,16 +90,20 @@ func DefaultStages() []Stage {
 			return discoveryRun(ctx, sc.st, sc.Capabilities, sc.scope)
 		},
 		func(ctx context.Context, sc *ScanContext) error {
-			return portscan.Run(ctx, sc.st, sc.Capabilities, portscan.Options{
-				Tier:  portscan.ResolveTier(""),
-				Ports: portscan.DefaultPortSet,
+			return portRun(ctx, sc.st, sc.Capabilities, portscan.Options{
+				Tier:    portscan.ResolveTier(""),
+				Ports:   portscan.DefaultPortSet,
+				InScope: sc.inScope,
 			})
 		},
 		func(ctx context.Context, sc *ScanContext) error {
-			return fingerprint.Run(ctx, sc.st, sc.Capabilities, fingerprint.Options{})
+			return fingerprintRun(ctx, sc.st, sc.Capabilities, fingerprint.Options{})
 		},
 	}
 }
+
+// portStage is the position of the port stage among the default stages.
+const portStage = 1
 
 // namedStage pairs a stage body with the agent name used for its progress event.
 type namedStage struct {
@@ -105,8 +114,9 @@ type namedStage struct {
 // Run drives the staged scan to completion and returns the accumulated,
 // Normalize()d payload. It detects runtime capabilities once (ENG-06), assembles
 // the three built-in default stages against the internal accumulator directly
-// (D-02), appends Config.ExtraStages wrapped against the public ScanContext
-// facade in declared order (D-06), then runs them under one cancelable loop:
+// (D-02), or their Config.Replace replacements, appends Config.ExtraStages
+// wrapped against the public ScanContext facade in declared order (D-06), then
+// runs them under one cancelable loop:
 // ctx is checked BEFORE each stage, so a ctx canceled before the first stage
 // runs zero stage bodies, and a stage error short-circuits the rest
 // (feed-forward). Run OWNS progress sequencing (D-08): each Event gets a
@@ -121,7 +131,9 @@ type namedStage struct {
 // scan_status "cancelled" TOGETHER with the context error, so callers that check
 // err first (and exit non-zero) are unaffected while callers that want partial
 // results can keep them. Any other stage error returns the zero payload and the
-// error; a completed run leaves scan_status null. The signature is locked.
+// error; a completed run leaves scan_status null. An asset whose port scan was
+// cut off, or never started, carries port_scan and port_scan_reason in its
+// classification evidence. The signature is locked.
 //
 // Scope guard (external review F4): before anything else Run calls CheckScope
 // and returns the zero payload and a *ScopeError (errors.Is ErrScopeNotPrivate)
@@ -131,6 +143,9 @@ type namedStage struct {
 // re-enumerated after the check. A completed or cancelled run carries the
 // accepted decision in payload.ScanScope, which v8 output never contains.
 func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, error) {
+	// A private copy: a stage that kept the caller's slice must not be able to
+	// change the scope after the check.
+	cfg.CIDRs = append([]string(nil), cfg.CIDRs...)
 	decision, err := CheckScope(cfg.CIDRs, cfg.AllowPublicScope)
 	if err != nil {
 		return payload.Payload{}, err
@@ -145,7 +160,14 @@ func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, e
 	}
 	caps := capabilities.Detect()
 	st := scanstate.New(fullPayloadType, collectorVersion)
-	sc := &ScanContext{st: st, Capabilities: caps, scope: scope}
+	sc := &ScanContext{st: st, Capabilities: caps, scope: scope, approvedText: append([]string{}, decision.Authorised...)}
+	for _, p := range decision.Authorised {
+		prefix, err := netip.ParsePrefix(p)
+		if err != nil {
+			return payload.Payload{}, fmt.Errorf("scanner: approved scope entry %q: %w", p, err)
+		}
+		sc.approved = append(sc.approved, prefix)
+	}
 
 	ports := cfg.Ports
 	if len(ports) == 0 {
@@ -157,11 +179,16 @@ func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, e
 			return discoveryRun(ctx, st, caps, scope)
 		}},
 		{"port", func(ctx context.Context) error {
-			return portscan.Run(ctx, st, caps, portscan.Options{Tier: portscan.ResolveTier(cfg.Timing), Ports: ports})
+			return portRun(ctx, st, caps, portscan.Options{Tier: portscan.ResolveTier(cfg.Timing), Ports: ports, InScope: sc.inScope})
 		}},
 		{"fingerprint", func(ctx context.Context) error {
-			return fingerprint.Run(ctx, st, caps, fingerprint.Options{ProbeFragile: cfg.ProbeFragile})
+			return fingerprintRun(ctx, st, caps, fingerprint.Options{ProbeFragile: cfg.ProbeFragile})
 		}},
+	}
+	for i, repl := range []Stage{cfg.Replace.Discovery, cfg.Replace.Port, cfg.Replace.Fingerprint} {
+		if repl != nil {
+			stages[i].run = func(ctx context.Context) error { return repl(ctx, sc) }
+		}
 	}
 	for i := range cfg.ExtraStages {
 		extra := cfg.ExtraStages[i]
@@ -184,6 +211,10 @@ func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, e
 			em.log("warn", fmt.Sprintf("scope override used: authorised scope %s; non-private entries %s",
 				strings.Join(decision.Authorised, ", "), strings.Join(decision.Public, ", ")))
 		}
+		if decision.AutoDetectFallback {
+			em.log("warn", fmt.Sprintf("interfaces could not be listed, or none has a usable IPv4 network: "+
+				"scope fell back to [%s], other attached networks may be missing", strings.Join(decision.Authorised, ", ")))
+		}
 		for _, tok := range cfg.CIDRs {
 			if _, ok := netutil.ParseScopeToken(tok); !ok {
 				em.log("warn", fmt.Sprintf("scope entry %q ignored: not an IPv4 network", tok))
@@ -194,11 +225,13 @@ func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, e
 
 	em.lifecycle(progress.PhaseStart, nil, 0)
 	var runErr error
-	for _, ns := range stages {
+	portStarted := false
+	for i, ns := range stages {
 		if err := ctx.Err(); err != nil {
 			runErr = err
 			break
 		}
+		portStarted = portStarted || i == portStage
 		name := ns.name
 		em.lifecycle(progress.AgentStart, &name, 0)
 		if err := ns.run(ctx); err != nil {
@@ -211,6 +244,10 @@ func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, e
 		if cfg.DetailedEvents {
 			em.lifecycle(progress.AgentDone, &name, len(st.Assets()))
 		}
+	}
+	if isCancel(runErr) && !portStarted {
+		// The partial payload lists hosts nobody scanned; say so on each of them.
+		portscan.MarkUnreached(st)
 	}
 	em.lifecycle(progress.PhaseDone, nil, 0)
 	if cfg.DetailedEvents {
@@ -248,8 +285,9 @@ func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, e
 // record (never marshalled into v8 output).
 func scanScopeOf(d ScopeDecision) *payload.ScanScope {
 	return &payload.ScanScope{
-		AuthorisedScope:   append([]string{}, d.Authorised...),
-		ScopeOverrideUsed: d.OverrideUsed,
+		AuthorisedScope:    append([]string{}, d.Authorised...),
+		ScopeOverrideUsed:  d.OverrideUsed,
+		AutoDetectFallback: d.AutoDetectFallback,
 	}
 }
 

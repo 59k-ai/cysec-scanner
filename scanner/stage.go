@@ -5,6 +5,7 @@ package scanner
 
 import (
 	"context"
+	"net/netip"
 
 	"github.com/59k-ai/cysec-scanner/internal/capabilities"
 	"github.com/59k-ai/cysec-scanner/internal/scanstate"
@@ -13,7 +14,8 @@ import (
 
 // Stage is a public pipeline stage (D-04): a unit of scan work that runs against
 // the narrow ScanContext facade. Run executes the built-in default stages first,
-// then every Config.ExtraStages in declared order (D-06).
+// or their Config.Replace replacements, then every Config.ExtraStages in declared
+// order (D-06).
 type Stage func(ctx context.Context, sc *ScanContext) error
 
 // ScanContext is the narrow public facade a Stage sees (D-04). It exposes ONLY
@@ -30,6 +32,11 @@ type ScanContext struct {
 	// DefaultStages' discovery stage sweeps it, so appending that stage as an
 	// extra stage cannot bypass the guard by auto-detecting again.
 	scope []string
+	// approved holds the prefixes the guard approved (ScopeDecision.Authorised),
+	// parsed for address checks; approvedText is the same list as text. Neither
+	// changes after Run built the context, so they are read without a lock.
+	approved     []netip.Prefix
+	approvedText []string
 }
 
 // Assets returns a snapshot copy of the accumulated assets. The copy is shallow:

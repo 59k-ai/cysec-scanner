@@ -37,8 +37,20 @@ func seedAsset(t *testing.T, banner string, svc payload.ServiceItem) *scanstate.
 		IPAddress:  &ip,
 		Services:   []payload.ServiceItem{svc},
 	})
-	st.SetServiceBanners("ip:10.0.0.10", map[int]string{svc.Port: banner})
+	setBanner(t, st, "ip:10.0.0.10", svc.Port, banner)
 	return st
+}
+
+// setBanner stores one captured banner the way the port stage does.
+func setBanner(t *testing.T, st *scanstate.ScanState, id string, port int, banner string) {
+	t.Helper()
+	found, err := st.UpdateAssetBanners(id, func(_ *payload.AssetItem, banners map[int]string) error {
+		banners[port] = banner
+		return nil
+	})
+	if err != nil || !found {
+		t.Fatalf("UpdateAssetBanners(%s) = %t, %v", id, found, err)
+	}
 }
 
 func runStage(t *testing.T, st *scanstate.ScanState) payload.Payload {
@@ -314,7 +326,7 @@ func seedAssetWithEvidence(t *testing.T, evidence map[string]string, svc payload
 		},
 	})
 	if banner != "" {
-		st.SetServiceBanners("ip:10.0.0.20", map[int]string{svc.Port: banner})
+		setBanner(t, st, "ip:10.0.0.20", svc.Port, banner)
 	}
 	return st
 }

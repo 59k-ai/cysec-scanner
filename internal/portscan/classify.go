@@ -171,10 +171,31 @@ func securityFlags(openPorts []int) []string {
 		if p == portHTTP && has443 {
 			continue // HTTP->HTTPS redirect, not an exposed insecure service
 		}
-		f := insecureServicePorts[p]
-		flags = append(flags, fmt.Sprintf("%d:%s:%s", p, f.flag, f.severity))
+		flags = append(flags, formatFlag(p, insecureServicePorts[p]))
 	}
 	return flags
+}
+
+// withoutPortFlags returns flags without the ones securityFlags can raise, so a
+// verdict over a grown port set replaces the earlier one: port 80 is flagged
+// until 443 turns up. The result is a new non-nil slice.
+func withoutPortFlags(flags []string) []string {
+	own := map[string]bool{}
+	for p, f := range insecureServicePorts {
+		own[formatFlag(p, f)] = true
+	}
+	kept := []string{}
+	for _, f := range flags {
+		if !own[f] {
+			kept = append(kept, f)
+		}
+	}
+	return kept
+}
+
+// formatFlag renders one "port:flag:severity" entry.
+func formatFlag(port int, f insecureFlag) string {
+	return fmt.Sprintf("%d:%s:%s", port, f.flag, f.severity)
 }
 
 // classifyInput bundles everything the classifier reads: the open ports, the
@@ -470,7 +491,8 @@ func portSignature(ports []int) string {
 // replacing it: it nil-guards the classification pointer, initialises the evidence
 // map and security-flags slice when absent, writes each verdict evidence entry
 // INTO the existing map (preserving discovery's l2_segment/os_ttl_family/mdns/
-// netbios keys), appends the verdict's security flags, and sets the asset type /
+// netbios keys), replaces the security flags an earlier verdict raised (flags of
+// any other origin stay), and sets the asset type /
 // confidence / rule name on both the classification and the asset.
 func mergeVerdict(a *payload.AssetItem, v verdict) {
 	if a.Classification == nil {
@@ -487,7 +509,7 @@ func mergeVerdict(a *payload.AssetItem, v verdict) {
 	for k, val := range v.Evidence {
 		c.Evidence[k] = val
 	}
-	c.SecurityFlags = append(c.SecurityFlags, v.SecurityFlags...)
+	c.SecurityFlags = append(withoutPortFlags(c.SecurityFlags), v.SecurityFlags...)
 
 	c.AssetType = v.AssetType
 	c.Confidence = v.Confidence

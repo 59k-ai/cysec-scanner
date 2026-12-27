@@ -88,6 +88,17 @@ one of them, so 10.0.0.0/7 is refused.
 - The scope is resolved once. Without `--cidr`, discovery sweeps the
   auto-detected prefixes the guard checked; an interface that comes up after
   the check is not swept.
+- If the local interfaces cannot be listed, or none has a usable IPv4 network,
+  auto-detect falls back to one /24 around the primary address. The detailed
+  event stream then carries one warning, and library consumers see
+  `AutoDetectFallback` on `scanner.ScopeDecision` and `payload.ScanScope`.
+- Library consumers can replace built-in stages (`scanner.Config.Replace`), add
+  assets (`ScanContext.AddAsset`) and hand over open ports another tool found
+  (`ScanContext.RecordOpenPorts`). The scope check runs first in every case,
+  and the built-in port stage checks each address again before it connects. An
+  asset it leaves out carries `port_scan: not_scanned` and a `port_scan_reason`
+  in its classification evidence. If the port scan is interrupted, assets it did
+  not finish carry `port_scan: partial` or `not_scanned` with reason `failed`.
 
 ## Downloads
 

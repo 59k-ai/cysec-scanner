@@ -146,3 +146,27 @@ func Check(tokens []string, allowPublic bool) (Decision, error) {
 	d.OverrideUsed = allowPublic && len(d.Public) > 0
 	return d, nil
 }
+
+// IsPrivate reports whether one address lies in the private address space the
+// guard accepts without the override. An IPv4-mapped IPv6 address is judged by
+// its IPv4 address, and a zone is ignored: it names the link, not the range.
+func IsPrivate(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	_, class := Classify(addr.WithZone("").String())
+	return class == Private
+}
+
+// Contains reports whether addr lies in one of prefixes. An IPv4-mapped IPv6
+// address is judged by its IPv4 address. A zoned address is never contained: a
+// prefix does not say which link it means.
+func Contains(prefixes []netip.Prefix, addr netip.Addr) bool {
+	addr = addr.Unmap()
+	for _, p := range prefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}

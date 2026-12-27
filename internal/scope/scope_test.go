@@ -5,6 +5,7 @@ package scope
 
 import (
 	"errors"
+	"net/netip"
 	"reflect"
 	"strings"
 	"testing"
@@ -168,5 +169,33 @@ func TestCheck(t *testing.T) {
 				t.Errorf("Decision = %+v, want %+v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestIsPrivateAndContains(t *testing.T) {
+	prefixes := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24"), netip.MustParsePrefix("fe80::/64")}
+	for _, tc := range []struct {
+		addr              string
+		private, contains bool
+	}{
+		{"10.0.0.5", true, true},
+		{"::ffff:10.0.0.5", true, true},
+		{"10.0.1.5", true, false},
+		{"8.8.8.8", false, false},
+		{"::ffff:8.8.8.8", false, false},
+		{"fe80::1", true, true},
+		{"fe80::1%eth0", true, false},
+		{"2001:db8::1%eth0", false, false},
+	} {
+		a := netip.MustParseAddr(tc.addr)
+		if got := IsPrivate(a); got != tc.private {
+			t.Errorf("IsPrivate(%s) = %t, want %t", tc.addr, got, tc.private)
+		}
+		if got := Contains(prefixes, a); got != tc.contains {
+			t.Errorf("Contains(%s) = %t, want %t", tc.addr, got, tc.contains)
+		}
+	}
+	if IsPrivate(netip.Addr{}) || Contains(prefixes, netip.Addr{}) {
+		t.Error("the zero address is private or contained")
 	}
 }

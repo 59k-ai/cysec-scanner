@@ -21,7 +21,7 @@ import (
 func withLocalNetworks(t *testing.T, nets []string) {
 	t.Helper()
 	prev := localNetworks
-	localNetworks = func() []string { return nets }
+	localNetworks = func() ([]string, bool) { return nets, false }
 	t.Cleanup(func() { localNetworks = prev })
 }
 
@@ -278,12 +278,12 @@ func withShiftingLocalNetworks(t *testing.T, first, then []string) {
 	t.Helper()
 	prev := localNetworks
 	calls := 0
-	localNetworks = func() []string {
+	localNetworks = func() ([]string, bool) {
 		calls++
 		if calls == 1 {
-			return first
+			return first, false
 		}
-		return then
+		return then, false
 	}
 	t.Cleanup(func() { localNetworks = prev })
 }
