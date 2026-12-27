@@ -7,9 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
-	"io/fs"
 	"net"
 	"net/netip"
 	"os"
@@ -156,28 +154,56 @@ func TestLive(t *testing.T) {
 
 // inNamespace runs the calling test again as root of a new network namespace, so
 // that nothing it does touches the machine. It reports whether this is that run.
+// Without root it tries a user namespace. With L2_REQUIRE_SOCKETS=1, as in CI, a
+// test that cannot run fails.
 func inNamespace(t *testing.T) bool {
-	const env = "L2_TEST_NAMESPACE"
-	if os.Getenv(env) != "" {
+	t.Helper()
+	if os.Getenv(namespaceEnv) != "" {
 		return true
 	}
-	if os.Getuid() != 0 {
-		t.Skip("needs root")
+	cannot := func(why string) {
+		t.Helper()
+		why += "; to run this test: go test -c ./internal/l2 && sudo ./l2.test -test.run " + t.Name()
+		if os.Getenv("L2_REQUIRE_SOCKETS") != "" {
+			t.Fatal(why)
+		}
+		t.Skip(why)
 	}
 	if _, err := exec.LookPath("ip"); err != nil {
-		t.Skip("needs the ip command")
+		cannot("the ip command is missing")
 	}
 	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
-	cmd.Env = append(os.Environ(), env+"=1")
+	cmd.Env = append(os.Environ(), namespaceEnv+"=1")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWNET}
-	out, err := cmd.CombinedOutput()
-	if errors.Is(err, fs.ErrPermission) {
-		t.Skipf("no network namespace: %v", err)
+	if os.Getuid() != 0 {
+		cmd.SysProcAttr.Cloneflags |= syscall.CLONE_NEWUSER
+		cmd.SysProcAttr.UidMappings = []syscall.SysProcIDMap{{HostID: os.Getuid(), Size: 1}}
+		cmd.SysProcAttr.GidMappings = []syscall.SysProcIDMap{{HostID: os.Getgid(), Size: 1}}
 	}
-	if err != nil {
+	out, err := cmd.CombinedOutput()
+	switch {
+	case cmd.Process == nil:
+		cannot(fmt.Sprintf("no network namespace here: %v", err))
+	case err != nil:
 		t.Errorf("%v\n%s", err, out)
+	case bytes.Contains(out, []byte("--- SKIP")):
+		cannot("this system gives a network namespace, but no rights in it")
 	}
 	return false
+}
+
+const namespaceEnv = "L2_TEST_NAMESPACE"
+
+// cable makes a virtual cable between eth7 and far7.
+func cable(t *testing.T) {
+	t.Helper()
+	// Ubuntu lets any user make a user namespace, but may withhold its rights.
+	if fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW, 0); err != nil {
+		t.Skipf("no rights in the namespace: %v", err)
+	} else {
+		_ = unix.Close(fd)
+	}
+	ip(t, "link add eth7 address "+ownMAC+" type veth peer name far7 address "+ownMAC2)
 }
 
 func ip(t *testing.T, args string) {
@@ -203,18 +229,22 @@ func TestSessionOnRealSockets(t *testing.T) {
 	if !inNamespace(t) {
 		return
 	}
-	ip(t, "link add eth7 address "+ownMAC+" type veth peer name far7 address "+ownMAC2)
+	cable(t)
 	ip(t, "addr add 192.168.10.5/24 dev eth7")
 	ip(t, "addr add "+ownLink+"/64 dev eth7 nodad")
 	ip(t, "link set eth7 up")
-	ip(t, "link set far7 up")
 	view := func() (hostView, error) {
 		h, err := readHost()
 		h.links = slices.DeleteFunc(h.links, func(i netutil.Interface) bool { return i.Name != "eth7" })
 		return h, err
 	}
+	// Without the other end up there is no carrier.
+	if h, err := view(); err != nil || len(h.links) != 1 || h.links[0].Running {
+		t.Fatalf("before the cable is in: %+v, %v", h, err)
+	}
+	ip(t, "link set far7 up")
 	h, err := view()
-	if err != nil || len(h.links) != 1 {
+	if err != nil || len(h.links) != 1 || !h.links[0].Running {
 		t.Fatalf("%+v, %v", h, err)
 	}
 	peer, err := net.InterfaceByName("far7")
@@ -244,7 +274,7 @@ func TestSessionOnRealSockets(t *testing.T) {
 	tab := NewTable()
 	sys := hostSystem()
 	sys.host = view
-	s := start(ctx, Options{Listen: 3 * time.Second, ARPPerSecond: 200}, tab, sys)
+	s := start(ctx, Options{Listen: 3 * time.Second, ARPPerSecond: 50}, tab, sys)
 	if n := promiscuity(t, "eth7"); n != "0" {
 		t.Errorf("promiscuity %s", n)
 	}
@@ -326,7 +356,7 @@ func TestSessionOnRealSockets(t *testing.T) {
 	if e := tab.snapshot()[nthMAC(8)]; e == nil || !onlyProbed(e.addrs[netip.MustParseAddr("10.20.30.8")]) {
 		t.Errorf("the answer to our probe: %+v", e)
 	}
-	wantCoverage(t, s.Stop(), full("eth7"))
+	wantCoverage(t, s.Stop(), partial("eth7", "tagged_ranges"))
 	if after := openFDs(t); after != before {
 		t.Errorf("%d open files, %d before the session", after, before)
 	}
@@ -350,7 +380,7 @@ func TestDropsAreCounted(t *testing.T) {
 	if !inNamespace(t) {
 		return
 	}
-	ip(t, "link add eth7 type veth peer name far7")
+	cable(t)
 	ip(t, "link set eth7 up")
 	ip(t, "link set far7 up")
 	var ends [2]link

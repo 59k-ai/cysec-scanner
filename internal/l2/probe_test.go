@@ -6,10 +6,12 @@ package l2
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -30,10 +32,16 @@ func nic(name, mac string, addrs ...string) netutil.Interface {
 	if err != nil {
 		panic(err)
 	}
-	i := netutil.Interface{Name: name, MAC: hw}
+	i := netutil.Interface{Name: name, MAC: hw, Running: true}
 	for _, a := range addrs {
 		i.Addrs = append(i.Addrs, netip.MustParsePrefix(a))
 	}
+	return i
+}
+
+// unplugged is i without a carrier.
+func unplugged(i netutil.Interface) netutil.Interface {
+	i.Running = false
 	return i
 }
 
@@ -74,6 +82,7 @@ func TestARPTargets(t *testing.T) {
 		links []netutil.Interface // default eth0
 		want  []string
 		over  []string
+		tag   []string // interfaces with ranges seen only in tagged frames
 	}{
 		{name: "nothing seen"},
 		{name: "the /24 of a foreign address", sight: []Sighting{arp(hostMAC, "172.16.5.10")},
@@ -81,7 +90,18 @@ func TestARPTargets(t *testing.T) {
 		{name: "on-link, public, link-local and answered addresses start no sweep", sight: []Sighting{
 			arp(hostMAC, "192.168.10.77"), arp(hostMAC, "8.8.8.8"), arp(hostMAC, "169.254.3.3"), arp(hostMAC, "172.16.5.10", probed)}},
 		{name: "another protocol starts no sweep", sight: []Sighting{seen(hostMAC, "mdns", "172.16.5.10")}},
-		{name: "a tagged frame starts no sweep", sight: []Sighting{arp(hostMAC, "172.16.5.10", vlan(7))}},
+		{name: "a tagged frame starts no sweep", sight: []Sighting{arp(hostMAC, "172.16.5.10", vlan(7))}, tag: []string{"eth0"}},
+		{name: "a range seen tagged and untagged is swept", sight: []Sighting{
+			arp(hostMAC, "172.16.5.10", vlan(7)), arp(otherMAC, "172.16.5.11")},
+			want: []string{"eth0 172.16.5.1-172.16.5.254(254)"}},
+		{name: "a range seen tagged here and untagged on its VLAN interface", links: []netutil.Interface{eth0, eth1},
+			sight: []Sighting{arp(hostMAC, "172.16.5.10", vlan(7)), arp(hostMAC, "172.16.5.10", on("eth1"))},
+			want:  []string{"eth1 172.16.5.1-172.16.5.254(254)"}},
+		{name: "a tagged range of an excluded MAC", sight: []Sighting{arp(hostMAC, "172.16.5.10", vlan(7))},
+			opt: Options{ExcludeMACs: []string{hostMAC}}},
+		{name: "nothing without a carrier", links: []netutil.Interface{unplugged(eth0), eth1},
+			sight: []Sighting{arp(hostMAC, "172.16.5.10")}, opt: Options{ExtraRanges: prefixes("10.1.0.8/30")},
+			want: []string{"eth1 10.1.0.9-10.1.0.10(2)"}},
 		{name: "on the interface where it was seen", links: []netutil.Interface{eth0, eth1},
 			sight: []Sighting{arp(hostMAC, "172.16.5.10", on("eth1"))},
 			want:  []string{"eth1 172.16.5.1-172.16.5.254(254)"}},
@@ -105,14 +125,28 @@ func TestARPTargets(t *testing.T) {
 		{name: "never our own address", opt: Options{ExtraRanges: prefixes("192.168.10.4/30")},
 			want: []string{"eth0 192.168.10.6-192.168.10.6(1)"}},
 		{name: "extra ranges that are not private IPv4",
-			opt: Options{ExtraRanges: append(prefixes("8.8.8.0/24", "10.0.0.0/7", "0.0.0.0/0", "127.0.0.0/8", "fd00::/120"), netip.Prefix{})}},
+			opt:  Options{ExtraRanges: prefixes("127.0.0.0/8", "10.1.0.8/30")},
+			want: []string{"eth0 10.1.0.9-10.1.0.10(2)"}, over: []string{"eth0"}},
+		{name: "a public extra range", opt: Options{ExtraRanges: prefixes("8.8.8.0/24")}, over: []string{"eth0"}},
+		{name: "a mixed extra range", opt: Options{ExtraRanges: prefixes("10.0.0.0/7")}, over: []string{"eth0"}},
+		{name: "everything as extra range", opt: Options{ExtraRanges: prefixes("0.0.0.0/0")}, over: []string{"eth0"}},
+		{name: "an IPv6 extra range", opt: Options{ExtraRanges: prefixes("fd00::/120")}, over: []string{"eth0"}},
+		{name: "an unreadable extra range", opt: Options{ExtraRanges: make([]netip.Prefix, 1)}, over: []string{"eth0"}},
+		{name: "an unreadable excluded MAC stops everything", sight: []Sighting{arp(hostMAC, "172.16.5.10")},
+			opt: Options{ExtraRanges: prefixes("10.1.0.8/30"), ExcludeMACs: []string{"00:00:5e:00:53"}}},
+		{name: "an unreadable excluded prefix stops everything", sight: []Sighting{arp(hostMAC, "172.16.5.10")},
+			opt: Options{ExtraRanges: prefixes("10.1.0.8/30"), ExcludePrefixes: make([]netip.Prefix, 1)}},
+		{name: "a prefix with all mapped addresses says nothing clear", sight: []Sighting{arp(hostMAC, "172.16.5.10")},
+			opt: Options{ExcludePrefixes: prefixes("::ffff:0:0/90")}},
+		{name: "all of IPv6 excluded", opt: Options{ExtraRanges: prefixes("10.1.0.8/30"), ExcludePrefixes: prefixes("::/0")},
+			want: []string{"eth0 10.1.0.9-10.1.0.10(2)"}},
 		{name: "each address once", sight: []Sighting{arp(hostMAC, "172.16.5.10")},
 			opt:  Options{ExtraRanges: prefixes("172.16.5.0/24", "172.16.5.0/28", "172.16.5.0/24")},
 			want: []string{"eth0 172.16.5.1-172.16.5.254(254)"}},
 		{name: "excluded prefixes", sight: []Sighting{arp(hostMAC, "172.16.5.10"), arp(otherMAC, "172.16.6.10")},
 			opt: Options{ExtraRanges: prefixes("10.1.0.0/29", "10.2.0.0/16"),
 				ExcludePrefixes: prefixes("172.16.5.128/25", "172.16.6.0/24", "10.1.0.4/32", "::ffff:10.2.0.0/112")},
-			want: []string{"eth0 172.16.5.1-172.16.5.127(127)", "eth0 10.1.0.1-10.1.0.3(3)", "eth0 10.1.0.5-10.1.0.6(2)"}},
+			want: []string{"eth0 10.1.0.1-10.1.0.3(3)", "eth0 10.1.0.5-10.1.0.6(2)", "eth0 172.16.5.1-172.16.5.127(127)"}},
 		{name: "an excluded MAC starts no sweep", sight: []Sighting{arp(hostMAC, "172.16.5.10")},
 			opt: Options{ExcludeMACs: []string{"00-00-5E-00-53-01"}}},
 		{name: "addresses of an excluded MAC, however seen", sight: []Sighting{
@@ -121,38 +155,52 @@ func TestARPTargets(t *testing.T) {
 			opt: Options{ExcludeMACs: []string{hostMAC}},
 			want: []string{"eth0 172.16.5.1-172.16.5.2(2)", "eth0 172.16.5.4-172.16.5.5(2)",
 				"eth0 172.16.5.7-172.16.5.8(2)", "eth0 172.16.5.10-172.16.5.254(245)"}},
+		{name: "a device with an excluded address has no other address", sight: []Sighting{
+			arp(hostMAC, "172.16.5.10"), seen(hostMAC, "mdns", "192.168.10.66"), // starts no sweep
+			arp(otherMAC, "172.16.6.10"), arp(nthMAC(1), "172.16.6.3"), arp(nthMAC(1), "192.168.10.66", probed),
+			seen(nthMAC(2), "arp", "172.16.6.5"), seen(nthMAC(2), "netbios", "", unconfirmed("192.168.10.66"))},
+			opt:  Options{ExcludePrefixes: prefixes("192.168.10.66/32")},
+			want: []string{"eth0 172.16.6.1-172.16.6.2(2)", "eth0 172.16.6.4-172.16.6.4(1)", "eth0 172.16.6.6-172.16.6.254(249)"}},
+		{name: "a device with more addresses than the table keeps", sight: func() (ss []Sighting) {
+			for i := range maxAddrsPerMAC + 1 { // one of them may be the excluded one
+				ss = append(ss, arp(hostMAC, nthAddr(i+1)))
+			}
+			return ss
+		}(), opt: Options{ExcludePrefixes: prefixes("192.168.10.66/32")}},
 		{name: "exactly the budget", opt: Options{ExtraRanges: prefixes("10.1.0.0/20", "10.2.0.0/32", "10.2.0.2/32")},
 			want: []string{"eth0 10.1.0.1-10.1.15.254(4094)", "eth0 10.2.0.0-10.2.0.0(1)", "eth0 10.2.0.2-10.2.0.2(1)"}},
-		{name: "above the budget, the ranges with hosts go first", links: []netutil.Interface{eth0, eth1},
-			sight: []Sighting{arp(hostMAC, "172.16.5.10", on("eth1"))}, opt: Options{ExtraRanges: prefixes("10.0.0.0/8")},
-			want: []string{"eth1 172.16.5.1-172.16.5.254(254)", "...4096"}, over: []string{"eth0", "eth1"}},
-		{name: "only the interface that lost targets is over", links: []netutil.Interface{eth0, eth1},
-			sight: append(func() (ss []Sighting) { // 17 ranges with two hosts on eth0
+		{name: "the operator's ranges come before 17 forged ones", links: []netutil.Interface{eth0, eth1},
+			sight: func() (ss []Sighting) {
 				for i := range 17 {
 					ss = append(ss, arp(nthMAC(2*i), fmt.Sprintf("172.16.%d.1", i)), arp(nthMAC(2*i+1), fmt.Sprintf("172.16.%d.2", i)))
 				}
 				return ss
-			}(), arp(nthMAC(90), "172.17.1.1", on("eth1")), arp(nthMAC(91), "172.17.1.2", on("eth1")), arp(nthMAC(92), "172.17.1.3", on("eth1"))),
-			want: []string{"eth1 172.17.1.1-172.17.1.254(254)", "...4096"}, over: []string{"eth0"}},
+			}(), opt: Options{ExtraRanges: prefixes("10.1.0.0/24")},
+			want: []string{"eth0 10.1.0.1-10.1.0.254(254)", "eth1 10.1.0.1-10.1.0.254(254)", "...4096"}, over: []string{"eth0"}},
+		{name: "an extra range above the budget", links: []netutil.Interface{eth0, eth1},
+			sight: []Sighting{arp(hostMAC, "172.16.5.10", on("eth1"))}, opt: Options{ExtraRanges: prefixes("10.0.0.0/8")},
+			want: []string{"eth0 10.0.0.1-10.0.0.255(255)", "...4096"}, over: []string{"eth0", "eth1"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.links == nil {
 				tc.links = []netutil.Interface{eth0}
 			}
-			targets, over := arpTargets(tableOf(tc.sight...), tc.opt, hostWith(tc.links...))
-			got := ranges(targets)
+			plan := arpTargets(tableOf(tc.sight...), tc.opt, hostWith(tc.links...))
+			got := ranges(plan.targets)
 			if n := len(tc.want); n > 0 && strings.HasPrefix(tc.want[n-1], "...") {
-				got = append(got[:n-1:n-1], fmt.Sprintf("...%d", len(targets)))
+				got = append(got[:n-1:n-1], fmt.Sprintf("...%d", len(plan.targets)))
 			}
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("targets %q\n   want %q", got, tc.want)
 			}
-			want := map[string]bool{}
-			for _, i := range tc.over {
-				want[i] = true
-			}
-			if !reflect.DeepEqual(over, want) {
-				t.Errorf("over budget %v, want %v", over, want)
+			for _, c := range []struct {
+				what string
+				got  map[string]bool
+				want []string
+			}{{"over budget", plan.overBudget, tc.over}, {"tagged only", plan.taggedOnly, tc.tag}} {
+				if got := slices.Sorted(maps.Keys(c.got)); !slices.Equal(got, c.want) {
+					t.Errorf("%s: %v, want %v", c.what, got, c.want)
+				}
 			}
 		})
 	}

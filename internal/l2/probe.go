@@ -25,6 +25,9 @@ const maxARPTargets = 4096
 // maxFrame is the most that is read of a frame: a jumbo frame.
 const maxFrame = 9216
 
+var mappedIPv4 = netip.MustParsePrefix("::ffff:0:0/96")
+
+// allNodes is every IPv6 host on the link.
 var allNodes = netip.MustParseAddr("ff02::1")
 
 // arpTarget is one address to ask for on one interface.
@@ -40,18 +43,34 @@ type hostView struct {
 	addrs map[netip.Addr]bool // of all interfaces
 }
 
-// arpTargets returns the addresses to ask for, in order, at most maxARPTargets.
+// arpPlan is what one look at the table says about ARP. The maps are by
+// interface.
+type arpPlan struct {
+	targets    []arpTarget     // in order, at most maxARPTargets
+	overBudget map[string]bool // has addresses that did not fit, or an extra range it cannot use
+	taggedOnly map[string]bool // saw a range that no untagged frame showed
+}
+
+// arpTargets plans the addresses to ask for.
 //
-// First comes the /24 of each private address that a device outside our subnets
-// claimed, on the interface where it was seen; those with most devices lead.
-// Then come the extra ranges, on every interface. An interface without an IPv4
-// address gets none, because a request needs a sender address, and 0.0.0.0 can
-// make a starting host give up its own. Left out are public addresses, our own,
-// the excluded ones, and every address an excluded MAC was seen with.
+// First come the extra ranges, on every interface, so that no one on the wire
+// can push out what the operator asked for by inventing ranges. An extra range
+// that is not wholly private IPv4 space is skipped. Then comes the /24 of each
+// private address that a device outside our subnets claimed, on the interface
+// where it was seen; those with most devices lead. A range seen only in tagged
+// frames is left out: it is in a VLAN that our untagged request does not reach.
 //
-// overBudget names the interfaces with addresses that did not fit.
-func arpTargets(t *Table, o Options, h hostView) (targets []arpTarget, overBudget map[string]bool) {
-	overBudget = map[string]bool{}
+// An interface without a carrier or without an IPv4 address gets no target. A
+// request needs a sender address, and 0.0.0.0 can make a starting host give up
+// its own. Left out are public addresses, our own, the excluded ones, and every
+// address of an excluded device (see exclusions). If an exclusion cannot be
+// read, there are no targets at all.
+func arpTargets(t *Table, o Options, h hostView) arpPlan {
+	plan := arpPlan{overBudget: map[string]bool{}, taggedOnly: map[string]bool{}}
+	excluded := readExclusions(o)
+	if excluded.unreadable {
+		return plan
+	}
 	var onLink []netip.Prefix
 	var senders []string
 	for _, l := range h.links {
@@ -60,19 +79,18 @@ func arpTargets(t *Table, o Options, h hostView) (targets []arpTarget, overBudge
 				onLink = append(onLink, p.Masked())
 			}
 		}
-		if _, ok := ownIPv4(l, netip.Addr{}); ok {
+		if _, ok := ownIPv4(l, netip.Addr{}); ok && l.Running {
 			senders = append(senders, l.Name)
 		}
 	}
-	excluded := plainPrefixes(o.ExcludePrefixes)
-	excludedMACs := excludedMACs(o)
-	held := t.addrsOf(excludedMACs)
+	claims := t.ForeignIPv4(onLink) // first, so that no claim is newer than the exclusions
+	devices, held := t.excludedDevices(excluded)
 
 	planned := map[arpTarget]bool{}
 	// add plans the addresses of block, except the network and broadcast
 	// address of the range it is a part of.
 	add := func(iface string, block, whole netip.Prefix, skip []netip.Prefix) {
-		if overBudget[iface] || slices.ContainsFunc(excluded, func(p netip.Prefix) bool {
+		if plan.overBudget[iface] || slices.ContainsFunc(excluded.prefixes, func(p netip.Prefix) bool {
 			return p.Bits() <= block.Bits() && p.Contains(block.Addr())
 		}) {
 			return
@@ -81,15 +99,31 @@ func arpTargets(t *Table, o Options, h hostView) (targets []arpTarget, overBudge
 			target := arpTarget{iface, a}
 			if whole.Bits() < 31 && (a == whole.Addr() || !whole.Contains(a.Next())) ||
 				!hostAddr(a) || h.addrs[a] || held[a] || planned[target] ||
-				scope.Contains(excluded, a) || scope.Contains(skip, a) {
+				scope.Contains(excluded.prefixes, a) || scope.Contains(skip, a) {
 				continue
 			}
-			if len(targets) == maxARPTargets {
-				overBudget[iface] = true
+			if len(plan.targets) == maxARPTargets {
+				plan.overBudget[iface] = true
 				return
 			}
 			planned[target] = true
-			targets = append(targets, target)
+			plan.targets = append(plan.targets, target)
+		}
+	}
+
+	unusable := false
+	for _, p := range o.ExtraRanges {
+		p, ok := plainPrefix(p)
+		if _, class := scope.Classify(p.String()); !ok || class != scope.Private || !p.Addr().Is4() || p.Addr().IsLoopback() {
+			unusable = true
+			continue
+		}
+		// In blocks of a /24, so that a large range does not all go to the first
+		// interface, and an excluded part costs nothing.
+		for block := netip.PrefixFrom(p.Addr(), max(p.Bits(), 24)); p.Contains(block.Addr()) && len(plan.overBudget) < len(senders); block = nextBlock(block) {
+			for _, iface := range senders {
+				add(iface, block, p, nil)
+			}
 		}
 	}
 
@@ -97,40 +131,43 @@ func arpTargets(t *Table, o Options, h hostView) (targets []arpTarget, overBudge
 		iface string
 		p     netip.Prefix
 	}
-	devices := map[seenRange]map[string]bool{}
-	for _, c := range t.ForeignIPv4(onLink) {
-		// A tagged frame comes from a VLAN that our untagged request does not reach.
-		if c.Tagged || excludedMACs[c.MAC] || scope.Contains(excluded, c.Addr) || !slices.Contains(senders, c.Interface) {
+	seen := map[seenRange]map[string]bool{} // the devices in it
+	tagged := map[seenRange]bool{}
+	untagged := map[netip.Prefix]bool{}
+	for _, c := range claims {
+		if devices[c.MAC] {
 			continue
 		}
 		r := seenRange{c.Interface, netip.PrefixFrom(c.Addr, 24).Masked()}
-		if devices[r] == nil {
-			devices[r] = map[string]bool{}
+		if c.Tagged {
+			tagged[r] = true
+			continue
 		}
-		devices[r][c.MAC] = true
+		untagged[r.p] = true
+		if !slices.Contains(senders, c.Interface) {
+			continue
+		}
+		if seen[r] == nil {
+			seen[r] = map[string]bool{}
+		}
+		seen[r][c.MAC] = true
 	}
-	for _, r := range slices.SortedFunc(maps.Keys(devices), func(a, b seenRange) int {
-		return cmp.Or(cmp.Compare(len(devices[b]), len(devices[a])), a.p.Addr().Compare(b.p.Addr()), cmp.Compare(a.iface, b.iface))
+	for r := range tagged {
+		if !untagged[r.p] {
+			plan.taggedOnly[r.iface] = true
+		}
+	}
+	for _, r := range slices.SortedFunc(maps.Keys(seen), func(a, b seenRange) int {
+		return cmp.Or(cmp.Compare(len(seen[b]), len(seen[a])), a.p.Addr().Compare(b.p.Addr()), cmp.Compare(a.iface, b.iface))
 	}) {
 		add(r.iface, r.p, r.p, onLink)
 	}
-
-	for _, p := range plainPrefixes(o.ExtraRanges) {
-		if _, class := scope.Classify(p.String()); class != scope.Private || !p.Addr().Is4() || p.Addr().IsLoopback() {
-			continue
-		}
-		// In blocks of a /24, so that a large range does not all go to the first
-		// interface, and an excluded part costs nothing.
-		for block := netip.PrefixFrom(p.Addr(), max(p.Bits(), 24)); p.Contains(block.Addr()); block = nextBlock(block) {
-			for _, iface := range senders {
-				add(iface, block, p, nil)
-			}
-			if len(overBudget) == len(senders) {
-				return targets, overBudget
-			}
+	if unusable {
+		for _, iface := range senders {
+			plan.overBudget[iface] = true
 		}
 	}
-	return targets, overBudget
+	return plan
 }
 
 // nextBlock returns the IPv4 prefix after p, or one without a valid address.
@@ -144,55 +181,107 @@ func nextBlock(p netip.Prefix) netip.Prefix {
 	return netip.PrefixFrom(netip.AddrFrom4(b), p.Bits())
 }
 
-// plainPrefixes returns the valid prefixes in canonical form, an IPv4-mapped one
-// as IPv4.
-func plainPrefixes(ps []netip.Prefix) []netip.Prefix {
-	var out []netip.Prefix
-	for _, p := range ps {
-		if p.IsValid() {
-			p, _ = scope.Classify(p.String())
-			out = append(out, p)
-		}
+// plainPrefix returns p in canonical form, an IPv4-mapped one as IPv4. It
+// reports false for a prefix that is not valid, or that holds IPv4-mapped
+// addresses without being one IPv4 range; ::/0 means every IPv6 address.
+func plainPrefix(p netip.Prefix) (netip.Prefix, bool) {
+	if !p.IsValid() {
+		return p, false
 	}
-	return out
+	p, _ = scope.Classify(p.String())
+	return p, p.Bits() == 0 || !p.Overlaps(mappedIPv4)
 }
 
-func excludedMACs(o Options) map[string]bool {
-	out := map[string]bool{}
+// exclusions is what must not be probed. An excluded device is an excluded MAC,
+// or one that was seen with an excluded address; none of its addresses is asked
+// for.
+type exclusions struct {
+	macs     map[string]bool
+	prefixes []netip.Prefix
+	// any is true if the options name at least one exclusion. It rules out the
+	// echo request to ff02::1, which every device on the link receives.
+	any bool
+	// unreadable is true if one of them makes no sense. We cannot tell what it
+	// was meant to protect, so nothing at all is probed.
+	unreadable bool
+}
+
+func readExclusions(o Options) exclusions {
+	x := exclusions{macs: map[string]bool{}, any: len(o.ExcludeMACs)+len(o.ExcludePrefixes) > 0}
 	for _, s := range o.ExcludeMACs {
-		if mac, ok := canonicalMAC(s); ok {
-			out[mac] = true
-		}
+		mac, ok := canonicalMAC(s)
+		x.macs[mac] = true
+		x.unreadable = x.unreadable || !ok
 	}
-	return out
+	for _, p := range o.ExcludePrefixes {
+		p, ok := plainPrefix(p)
+		x.prefixes = append(x.prefixes, p)
+		x.unreadable = x.unreadable || !ok
+	}
+	return x
 }
 
-// addrsOf returns every address the given MACs were seen with, also those a
-// frame did not prove.
-func (t *Table) addrsOf(macs map[string]bool) map[netip.Addr]bool {
+// covers reports whether the device with this MAC is excluded. If the table had
+// no room for one of its addresses, that one may have been an excluded one.
+func (x exclusions) covers(mac string, e *entry) bool {
+	if x.macs[mac] {
+		return true
+	}
+	if len(x.prefixes) == 0 {
+		return false
+	}
+	if e.truncated {
+		return true
+	}
+	for a := range e.addrs {
+		if scope.Contains(x.prefixes, a) {
+			return true
+		}
+	}
+	for a := range e.unconfirmed {
+		if scope.Contains(x.prefixes, a) {
+			return true
+		}
+	}
+	return false
+}
+
+// excludedDevices returns the MACs of the excluded devices, and every address
+// they were seen with, also those a frame did not prove.
+func (t *Table) excludedDevices(x exclusions) (macs map[string]bool, addrs map[netip.Addr]bool) {
+	macs, addrs = map[string]bool{}, map[netip.Addr]bool{}
+	if !x.any {
+		return macs, addrs
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	out := map[netip.Addr]bool{}
-	for mac := range macs {
-		if e := t.macs[mac]; e != nil {
+	for mac, e := range t.macs {
+		if x.covers(mac, e) {
+			macs[mac] = true
 			for a := range e.addrs {
-				out[a] = true
+				addrs[a] = true
 			}
 			for a := range e.unconfirmed {
-				out[a] = true
+				addrs[a] = true
 			}
 		}
 	}
-	return out
+	return macs, addrs
 }
 
-// echoExcluded reports whether an exclusion forbids the echo request to ff02::1:
-// every IPv6 host on the link takes it and may answer from its link-local
-// address, so it cannot leave out a single one.
-func echoExcluded(o Options) bool {
-	return len(o.ExcludeMACs) > 0 || slices.ContainsFunc(o.ExcludePrefixes, func(p netip.Prefix) bool {
-		return p.Overlaps(netip.MustParsePrefix("fe80::/10")) || p.Contains(allNodes)
-	})
+// heldByExcluded reports whether an excluded device was seen with a.
+func (t *Table) heldByExcluded(a netip.Addr, x exclusions) bool {
+	if !x.any {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for mac, e := range t.macs {
+		if (e.addrs[a] != nil || e.unconfirmed[a]) && x.covers(mac, e) {
+			return true
+		}
+	}
+	return false
 }
 
 // ownIPv4 returns the address of l to ask for target with: the one in the subnet

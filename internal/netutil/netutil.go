@@ -178,13 +178,15 @@ func (v ifaceView) physical() bool {
 type Interface struct {
 	Name  string
 	Index int
-	MAC   net.HardwareAddr
-	Addrs []netip.Prefix // the interface's own addresses, each with its prefix length
+	// Running means that the link has a carrier.
+	Running bool
+	MAC     net.HardwareAddr
+	Addrs   []netip.Prefix // the interface's own addresses, each with its prefix length
 }
 
 // PhysicalInterfaces returns the interfaces that are up and not a loopback,
-// point-to-point or overlay link, with or without an IP address, by name. VLAN
-// interfaces are among them.
+// point-to-point or overlay link, with or without an IP address or a carrier, by
+// name. VLAN interfaces are among them.
 func PhysicalInterfaces() ([]Interface, error) {
 	views, err := listIfaceViews()
 	if err != nil {
@@ -199,7 +201,7 @@ func physicalInterfacesFrom(views []ifaceView) []Interface {
 		if !v.physical() {
 			continue
 		}
-		i := Interface{Name: v.name, Index: v.index, MAC: v.hw}
+		i := Interface{Name: v.name, Index: v.index, Running: v.flags&net.FlagRunning != 0, MAC: v.hw}
 		for _, n := range v.addrs {
 			if a, ok := netip.AddrFromSlice(n.IP); ok {
 				bits, _ := n.Mask.Size()

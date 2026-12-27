@@ -125,10 +125,11 @@ type fakeSystem struct {
 	links     map[string]*fakeLink
 	neighbour []neighbour
 	neighErr  error
+	pace      *pacer
 }
 
 func newFakeSystem(links ...netutil.Interface) *fakeSystem {
-	f := &fakeSystem{host: hostWith(links...), openErr: map[string]error{}, links: map[string]*fakeLink{}}
+	f := &fakeSystem{host: hostWith(links...), openErr: map[string]error{}, links: map[string]*fakeLink{}, pace: &pacer{}}
 	for _, l := range links {
 		f.links[l.Name] = &fakeLink{in: make(chan any), closed: make(chan struct{})}
 	}
@@ -143,6 +144,7 @@ func (f *fakeSystem) set(links ...netutil.Interface) {
 
 func (f *fakeSystem) system() system {
 	return system{
+		pace: f.pace,
 		host: func() (hostView, error) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
@@ -178,9 +180,53 @@ func eth0() netutil.Interface { return nic("eth0", ownMAC, "192.168.10.5/24", ow
 
 func announce(mac, addr string) []byte { return arpFrame(mac, mac, addr, 1) }
 
+// busiest returns the most requests within one second.
+func busiest(at []time.Time) int {
+	slices.SortFunc(at, time.Time.Compare)
+	most := 0
+	for i := range at {
+		n := 0
+		for _, u := range at[i:] {
+			if u.Sub(at[i]) < time.Second {
+				n++
+			}
+		}
+		most = max(most, n)
+	}
+	return most
+}
+
+// The limit is one for the process, however many sessions run.
+func TestARPRateOfTwoSessions(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var all []time.Time
+		var sessions []*Session
+		one, two := newFakeSystem(eth0()), newFakeSystem(eth0())
+		two.pace = one.pace
+		for _, f := range []*fakeSystem{one, two} {
+			sessions = append(sessions, start(t.Context(), Options{Listen: time.Minute, ExtraRanges: prefixes("10.1.0.0/24")}, NewTable(), f.system()))
+		}
+		for i, f := range []*fakeSystem{one, two} {
+			sessions[i].WaitWindow(t.Context())
+			sessions[i].Stop()
+			_, at := f.links["eth0"].arps(t, "192.168.10.5")
+			if len(at) < 200 {
+				t.Errorf("session %d sent only %d of 254 requests", i, len(at))
+			}
+			all = append(all, at...)
+		}
+		if most := busiest(all); most > 10 {
+			t.Errorf("%d ARP requests in one second", most)
+		}
+	})
+	if a, b := hostSystem().pace, hostSystem().pace; a == nil || a != b {
+		t.Error("the sessions of this process do not share their pace")
+	}
+}
+
 // At most ten ARP requests in any second, over all interfaces together.
 func TestARPRate(t *testing.T) {
-	for _, tc := range []struct{ set, want int }{{0, 10}, {-1, 10}, {10, 10}, {3, 3}, {25, 25}} {
+	for _, tc := range []struct{ set, want int }{{0, 10}, {-1, 10}, {10, 10}, {3, 3}, {25, 25}, {50, 50}, {51, 50}, {1 << 40, 50}} {
 		t.Run(fmt.Sprint(tc.set), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newFakeSystem(eth0(), nic("eth1", ownMAC2, "192.168.11.5/24"), nic("eth2", otherMAC, "192.168.12.5/24"))
@@ -199,17 +245,7 @@ func TestARPRate(t *testing.T) {
 					all = append(all, at...)
 				}
 				slices.SortFunc(all, time.Time.Compare)
-				most := 0
-				for i := range all {
-					n := 0
-					for _, u := range all[i:] {
-						if u.Sub(all[i]) < time.Second {
-							n++
-						}
-					}
-					most = max(most, n)
-				}
-				if most > tc.want {
+				if most := busiest(all); most > tc.want {
 					t.Errorf("%d ARP requests in one second, limit %d", most, tc.want)
 				}
 				if least := min(1016, tc.want*120-tc.want); len(all) < least {
@@ -223,19 +259,23 @@ func TestARPRate(t *testing.T) {
 func TestBudgetIsPerRun(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFakeSystem(eth0())
-		s := start(t.Context(), Options{Listen: 15 * time.Minute, ExtraRanges: prefixes("10.0.0.0/12")}, NewTable(), f.system())
-		time.Sleep(400 * time.Second)
-		// The range with a host goes first now, but the total stays the same.
-		f.links["eth0"].in <- announce(hostMAC, "172.16.5.10")
+		s := start(t.Context(), Options{Listen: 15 * time.Minute}, NewTable(), f.system())
+		in := f.links["eth0"].in
+		for i := range 20 {
+			in <- announce(nthMAC(i), fmt.Sprintf("172.16.%d.1", i))
+		}
+		time.Sleep(392 * time.Second) // between two looks at the table
+		// A range with more hosts goes first now, but the total stays the same.
+		in <- announce(nthMAC(30), "172.17.5.1")
+		in <- announce(nthMAC(31), "172.17.5.2")
 		s.WaitWindow(t.Context())
 		wantCoverage(t, s.Stop(), partial("eth0", "arp_budget"))
 		targets, _ := f.links["eth0"].arps(t, "192.168.10.5")
 		if len(targets) != 4096 {
 			t.Errorf("%d addresses asked, want 4096", len(targets))
 		}
-		at := slices.Index(targets, "172.16.5.1")
-		if at < 3990 || at > 4060 {
-			t.Errorf("the range with a host starts at request %d, want soon after 4000", at)
+		if at := slices.Index(targets, "172.17.5.1"); at < 3890 || at > 4000 {
+			t.Errorf("the range with more hosts starts at request %d, want about 3900", at)
 		}
 		slices.Sort(targets)
 		if n := len(slices.Compact(targets)); n != 4096 {
@@ -312,7 +352,8 @@ func TestSessionProbes(t *testing.T) {
 		s := start(t.Context(), Options{Listen: time.Minute, ExtraRanges: prefixes("10.1.0.0/29")}, NewTable(), f.system())
 		f.links["eth1"].in <- announce(hostMAC, "172.16.5.10")
 		s.WaitWindow(t.Context())
-		wantCoverage(t, s.Stop(), full("eth0"), partial("eth1", "no_ipv4_address"), full("eth2"))
+		// eth2 has no link-local address to send the echo from.
+		wantCoverage(t, s.Stop(), full("eth0"), partial("eth1", "no_ipv4_address"), partial("eth2", "no_ipv6_echo"))
 		if n := f.links["eth1"].count(); n != 0 {
 			t.Errorf("%d frames sent on an interface without IPv4", n)
 		}
@@ -358,7 +399,7 @@ func TestSessionFollowsAddressChanges(t *testing.T) {
 		if l.count() != sent {
 			t.Error("sent although the addresses are unknown")
 		}
-		wantCoverage(t, s.Stop(), partial("eth0", "no_ipv4_address"))
+		wantCoverage(t, s.Stop(), partial("eth0", "socket_error"))
 	})
 }
 
@@ -368,7 +409,10 @@ func TestExclusionsAreNotProbed(t *testing.T) {
 		s := start(t.Context(), Options{Listen: time.Minute, ExtraRanges: prefixes("10.1.0.0/26"),
 			ExcludeMACs: []string{hostMAC}, ExcludePrefixes: prefixes("10.1.0.2/32")}, NewTable(), f.system())
 		time.Sleep(time.Millisecond)
-		f.links["eth0"].in <- announce(hostMAC, "10.1.0.5") // seen after the plan was made
+		// Seen after the plan was made.
+		f.links["eth0"].in <- announce(hostMAC, "10.1.0.5")
+		f.links["eth0"].in <- announce(otherMAC, "10.1.0.7")
+		f.links["eth0"].in <- announce(otherMAC, "10.1.0.2")
 		s.WaitWindow(t.Context())
 		// Every IPv6 host answers an echo to ff02::1, the excluded one too.
 		wantCoverage(t, s.Stop(), partial("eth0", "echo_excluded"))
@@ -376,29 +420,135 @@ func TestExclusionsAreNotProbed(t *testing.T) {
 			t.Errorf("%d echo requests with an excluded MAC", n)
 		}
 		targets, _ := f.links["eth0"].arps(t, "192.168.10.5")
-		if len(targets) != 60 || slices.Contains(targets, "10.1.0.2") || slices.Contains(targets, "10.1.0.5") {
+		if len(targets) != 59 || slices.ContainsFunc(targets, func(a string) bool { return a == "10.1.0.2" || a == "10.1.0.5" || a == "10.1.0.7" }) {
 			t.Errorf("asked for %v", targets)
 		}
 	})
 }
 
-func TestEchoExclusion(t *testing.T) {
-	for _, tc := range []struct {
+// One echo reaches every device, so any exclusion rules it out. An exclusion
+// that cannot be read rules out every probe.
+func TestExclusionsStopTheEcho(t *testing.T) {
+	for name, tc := range map[string]struct {
 		opt  Options
-		want bool
+		arps int
 	}{
-		{Options{}, false},
-		{Options{ExcludePrefixes: prefixes("10.0.0.0/8", "fd00::/64", "2001:db8::/32")}, false},
-		{Options{ExcludePrefixes: prefixes("fe80::7/128")}, true},
-		{Options{ExcludePrefixes: prefixes("fe80::/10")}, true},
-		{Options{ExcludePrefixes: prefixes("::/0")}, true},
-		{Options{ExcludePrefixes: prefixes("ff02::1/128")}, true},
-		{Options{ExcludeMACs: []string{hostMAC}}, true},
+		"IPv4 prefix":               {Options{ExcludePrefixes: prefixes("10.200.0.0/16")}, 6},
+		"IPv6 prefix":               {Options{ExcludePrefixes: prefixes("2001:db8::/32")}, 6},
+		"MAC":                       {Options{ExcludeMACs: []string{hostMAC}}, 6},
+		"unreadable MAC":            {Options{ExcludeMACs: []string{hostMAC, "printer"}}, 0},
+		"unreadable prefix":         {Options{ExcludePrefixes: make([]netip.Prefix, 1)}, 0},
+		"unreadable, bad range too": {Options{ExcludeMACs: []string{""}, ExtraRanges: prefixes("8.8.8.0/24")}, 0},
 	} {
-		if got := echoExcluded(tc.opt); got != tc.want {
-			t.Errorf("%+v: %t, want %t", tc.opt, got, tc.want)
-		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFakeSystem(eth0(), nic("eth1", ownMAC2, "192.168.11.5/24"))
+				tc.opt.Listen, tc.opt.ExtraRanges = time.Minute, append(tc.opt.ExtraRanges, prefixes("10.1.0.0/29")...)
+				s := start(t.Context(), tc.opt, NewTable(), f.system())
+				f.links["eth0"].in <- announce(nthMAC(1), "192.168.10.9")
+				s.WaitWindow(t.Context())
+				wantCoverage(t, s.Stop(), partial("eth0", "echo_excluded"), partial("eth1", "echo_excluded"))
+				for _, l := range f.links {
+					if l.echoes() != 0 || l.count() != tc.arps {
+						t.Errorf("%d echoes, %d frames; want 0, %d", l.echoes(), l.count(), tc.arps)
+					}
+				}
+			})
+		})
 	}
+}
+
+// What counts is whether the echo went out.
+func TestEchoCoverage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		noV6 := nic("eth0", ownMAC, "192.168.10.5/24")
+		f := newFakeSystem(noV6)
+		s := start(t.Context(), Options{Listen: time.Minute}, NewTable(), f.system())
+		time.Sleep(7 * time.Second)
+		f.set(eth0()) // the address comes later, and goes again
+		time.Sleep(7 * time.Second)
+		f.set(noV6)
+		s.WaitWindow(t.Context())
+		wantCoverage(t, s.Stop(), full("eth0"))
+		if n := f.links["eth0"].echoes(); n != 1 {
+			t.Errorf("%d echoes", n)
+		}
+	})
+}
+
+func TestCarrier(t *testing.T) {
+	for name, tc := range map[string]struct {
+		before, during, after []netutil.Interface
+		want                  Coverage
+	}{
+		"at the start":   {[]netutil.Interface{unplugged(eth0())}, []netutil.Interface{eth0()}, []netutil.Interface{eth0()}, partial("eth0", "no_carrier")},
+		"for a time":     {[]netutil.Interface{eth0()}, []netutil.Interface{unplugged(eth0())}, []netutil.Interface{eth0()}, partial("eth0", "no_carrier")},
+		"interface gone": {[]netutil.Interface{eth0()}, nil, []netutil.Interface{eth0()}, partial("eth0", "no_carrier")},
+		"always there":   {[]netutil.Interface{eth0()}, []netutil.Interface{eth0()}, []netutil.Interface{eth0()}, full("eth0")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFakeSystem(tc.before...)
+				s := start(t.Context(), Options{Listen: time.Minute, ExtraRanges: prefixes("10.1.0.0/25")}, NewTable(), f.system())
+				time.Sleep(2 * time.Millisecond)
+				if !tc.before[0].Running && f.links["eth0"].count() != 0 {
+					t.Error("sent without a carrier")
+				}
+				f.set(tc.during...)
+				time.Sleep(refreshEvery)
+				sent := f.links["eth0"].count()
+				time.Sleep(2 * time.Second)
+				if off := len(tc.during) == 0 || !tc.during[0].Running; off != (f.links["eth0"].count() == sent) {
+					t.Errorf("%d frames sent, carrier off = %t", f.links["eth0"].count()-sent, off)
+				}
+				f.set(tc.after...)
+				s.WaitWindow(t.Context())
+				wantCoverage(t, s.Stop(), tc.want)
+				if targets, _ := f.links["eth0"].arps(t, "192.168.10.5"); len(targets) != 126 {
+					t.Errorf("%d addresses asked once the carrier was back, want all 126", len(targets))
+				}
+			})
+		})
+	}
+}
+
+func TestStoppedEarly(t *testing.T) {
+	for _, tc := range []struct {
+		after time.Duration
+		by    string
+		want  Coverage
+	}{
+		{59 * time.Second, "stop", partial("eth0", "stopped_early")},
+		{59 * time.Second, "cancel", partial("eth0", "stopped_early")},
+		{time.Minute, "stop", full("eth0")},
+		{2 * time.Minute, "cancel", full("eth0")},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			f := newFakeSystem(eth0())
+			s := start(ctx, Options{Listen: time.Minute}, NewTable(), f.system())
+			time.Sleep(tc.after)
+			if tc.by == "cancel" {
+				cancel()
+				time.Sleep(time.Hour) // Stop comes long after the end
+			}
+			wantCoverage(t, s.Stop(), tc.want)
+		})
+	}
+}
+
+func TestTaggedRanges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFakeSystem(eth0())
+		s := start(t.Context(), Options{Listen: time.Minute}, NewTable(), f.system())
+		f.links["eth0"].in <- taggedFrame{7, announce(hostMAC, "172.16.5.10")}
+		s.WaitWindow(t.Context())
+		wantCoverage(t, s.Stop(), partial("eth0", "tagged_ranges"))
+		if targets, _ := f.links["eth0"].arps(t, "192.168.10.5"); len(targets) != 0 {
+			t.Errorf("asked for %v", targets)
+		}
+	})
 }
 
 func TestSocketErrors(t *testing.T) {
@@ -441,10 +591,14 @@ func TestCoverageOrder(t *testing.T) {
 		reason string
 		add    fault
 	}{
-		{"echo_excluded", func(*fakeSystem, *Table) {}},
+		{"no_ipv6_echo", func(*fakeSystem, *Table) {}},
+		{"tagged_ranges", func(f *fakeSystem, _ *Table) {
+			f.links["eth0"].in <- taggedFrame{7, announce(nthMAC(1), "172.16.6.10")}
+		}},
+		{"echo_excluded", nil}, // set with the options below
 		{"arp_budget", func(f *fakeSystem, _ *Table) { f.links["eth0"].in <- announce(nthMAC(2), "172.16.5.10") }},
 		{"no_ipv4_address", func(f *fakeSystem, _ *Table) {
-			f.set(nic("eth0", ownMAC, ownLink+"/64"))
+			f.set(nic("eth0", ownMAC))
 			time.Sleep(refreshEvery)
 		}},
 		{"table_full", func(_ *fakeSystem, tab *Table) {
@@ -453,17 +607,33 @@ func TestCoverageOrder(t *testing.T) {
 			}
 		}},
 		{"frames_dropped", func(f *fakeSystem, _ *Table) { f.links["eth0"].lost = true }},
+		{"stopped_early", nil}, // set below
+		{"no_carrier", func(f *fakeSystem, _ *Table) {
+			f.set(unplugged(nic("eth0", ownMAC)))
+			time.Sleep(refreshEvery)
+		}},
 		{"socket_error", func(f *fakeSystem, _ *Table) { f.links["eth0"].in <- errLinkDown }},
 	}
 	for n := range steps {
 		t.Run(steps[n].reason, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				f, tab := newFakeSystem(eth0()), NewTable()
-				s := start(t.Context(), Options{Listen: time.Minute, ExcludeMACs: []string{otherMAC}}, tab, f.system())
-				time.Sleep(time.Millisecond)
+				f, tab := newFakeSystem(nic("eth0", ownMAC, "192.168.10.5/24")), NewTable()
+				o := Options{Listen: time.Second}
 				for _, step := range steps[:n+1] {
-					step.add(f, tab)
-					synctest.Wait()
+					switch step.reason {
+					case "echo_excluded":
+						o.ExcludeMACs = []string{otherMAC}
+					case "stopped_early":
+						o.Listen = time.Hour
+					}
+				}
+				s := start(t.Context(), o, tab, f.system())
+				time.Sleep(time.Second)
+				for _, step := range steps[:n+1] {
+					if step.add != nil {
+						step.add(f, tab)
+						synctest.Wait()
+					}
 				}
 				wantCoverage(t, s.Stop(), partial("eth0", steps[n].reason))
 			})
@@ -566,9 +736,7 @@ func TestCancel(t *testing.T) {
 				t.Errorf("%s closed %d times", name, l.closes)
 			}
 		}
-		if got := s.Stop(); len(got) != 2 {
-			t.Errorf("coverage %+v", got)
-		}
+		wantCoverage(t, s.Stop(), partial("eth0", "stopped_early"), partial("eth1", "stopped_early"))
 	})
 	synctest.Test(t, func(t *testing.T) { // the wait alone
 		f := newFakeSystem(eth0())

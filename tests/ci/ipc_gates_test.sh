@@ -8,8 +8,8 @@
 # second call in a pinned file, a raw listen wrapper, an aliased import, an
 # HTTP server value's ListenAndServe, a raw bind, a TLS listener, a test
 # server, an aliased crypto/tls import, a second bind in the file of the packet
-# socket, a bind in another file of that package, that bind removed) reddens the
-# gate.
+# socket, a bind in another file of that package, that bind removed or turned into
+# an IPv4 one) reddens the gate.
 #
 # Usage: bash tests/ci/ipc_gates_test.sh   (from anywhere inside the repo)
 set -u
@@ -178,6 +178,12 @@ S=$(copy_tree s)
 rm -f "$S/internal/l2/listen_linux.go"
 index_tree "$S"
 expect_fail S eng04_targets_exist "$S"
+
+# T: the pinned bind itself, turned into an IPv4 socket.
+T=$(copy_tree t)
+sed 's/&unix\.SockaddrLinklayer{/\&unix.SockaddrInet4{/' "$ROOT/internal/l2/listen_linux.go" > "$T/internal/l2/listen_linux.go"
+index_tree "$T"
+expect_fail T eng04_scan "$T"
 
 if [ "$FAILED" -ne 0 ]; then
 	echo "IPC_GATES_TEST_FAILED"

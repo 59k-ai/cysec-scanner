@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,14 +22,28 @@ import (
 type Coverage struct {
 	Interface string
 	Level     string // full, partial or unavailable
-	// Reason is empty for full. Of several reasons, the first in the order of
-	// the constants below is given.
+	// Reason is empty for full. For unavailable it is no_permission,
+	// platform_limited or socket_error. For partial it is the first that applies
+	// of:
+	//
+	//	 1. socket_error
+	//	 2. no_carrier
+	//	 3. stopped_early
+	//	 4. frames_dropped
+	//	 5. table_full
+	//	 6. no_ipv4_address
+	//	 7. arp_budget
+	//	 8. echo_excluded
+	//	 9. tagged_ranges
+	//	10. no_ipv6_echo
+	//
+	// The first five mean that frames were missed, the others that not every
+	// quiet device was asked.
 	Reason         string
 	RandomisedMACs int
 }
 
-// Values of Coverage.Level and Coverage.Reason. An unavailable interface has
-// no_permission, platform_limited or socket_error.
+// Values of Coverage.Level and Coverage.Reason.
 const (
 	levelFull        = "full"
 	levelPartial     = "partial"
@@ -38,36 +53,50 @@ const (
 	reasonNoPermission = "no_permission"
 	// The system or the kind of interface does not allow it.
 	reasonPlatform = "platform_limited"
-	// A socket failed, or the interface went down for a time.
+	// A socket failed, the interface went down for a time, or the system did not
+	// say which interfaces or neighbours it has.
 	reasonSocket = "socket_error"
+	// The interface had no carrier, or was gone, at some point.
+	reasonNoCarrier = "no_carrier"
+	// The session ended before Options.Listen had passed.
+	reasonStoppedEarly = "stopped_early"
 	// The kernel had more frames than this process could read.
 	reasonDropped = "frames_dropped"
 	// Table.Dropped: the table had no room for something.
 	reasonTableFull = "table_full"
 	// Without an own IPv4 address the session only listens there.
 	reasonNoIPv4 = "no_ipv4_address"
-	// Addresses worth an ARP request were not asked for: more than one run may
-	// ask for, or the session stopped before it got to them.
+	// Addresses worth an ARP request were not asked for: there were more than one
+	// run may ask for, the session ended before it got to them, or an extra range
+	// is not a private IPv4 range.
 	reasonARPBudget = "arp_budget"
-	// An exclusion forbids the echo request to all IPv6 hosts (echoExcluded).
+	// Exclusions rule out the echo request to all IPv6 hosts. With an exclusion
+	// that cannot be read, no ARP request was sent either.
 	reasonEchoExcluded = "echo_excluded"
+	// Some range was seen only in frames with a VLAN tag, so it was not swept.
+	reasonTagged = "tagged_ranges"
+	// No echo request went out, for want of an IPv6 link-local address.
+	reasonNoEcho = "no_ipv6_echo"
 )
 
 const (
 	defaultListen       = 120 * time.Second
 	defaultARPPerSecond = 10
-	// refreshEvery is how often the session looks at its own addresses and at
+	maxARPPerSecond     = 50 // a switch may shut a port that sends more
+	// refreshEvery is how often the session looks at its own interfaces and at
 	// the ranges seen so far.
 	refreshEvery = 5 * time.Second
 )
 
 // Options sets up a session.
 type Options struct {
-	Listen          time.Duration  // the window of WaitWindow; 0 means 120 seconds
-	ARPPerSecond    int            // over all interfaces together; 0 means 10
-	ExtraRanges     []netip.Prefix // private IPv4 ranges to ask for besides those seen
-	ExcludePrefixes []netip.Prefix // never probed
-	ExcludeMACs     []string       // never probed
+	Listen       time.Duration  // the window of WaitWindow; 0 means 120 seconds
+	ARPPerSecond int            // over all interfaces and sessions of the process; 0 means 10, the most is 50
+	ExtraRanges  []netip.Prefix // private IPv4 ranges to ask for besides those seen
+	// Never probed. Any exclusion rules out the echo request to all IPv6 hosts,
+	// and one that cannot be read rules out every probe.
+	ExcludePrefixes []netip.Prefix
+	ExcludeMACs     []string
 }
 
 // link is a socket on one interface. Its methods can be called at the same time.
@@ -98,12 +127,38 @@ type system struct {
 	host       func() (hostView, error)
 	open       func(netutil.Interface) (link, error)
 	neighbours func() ([]neighbour, error)
+	pace       *pacer
+}
+
+// pacer spaces the ARP requests of everyone who shares it.
+type pacer struct {
+	mu   sync.Mutex
+	next time.Time
+}
+
+// processPace is shared by all sessions of the process: the switch counts what
+// comes out of the port, whoever sent it.
+var processPace pacer
+
+// do runs send if it is time for a request, and then keeps the next one back for
+// interval. send reports whether it sent. do returns when the next request may
+// go out, and whether it ran send.
+func (p *pacer) do(interval time.Duration, send func() bool) (next time.Time, ran bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if time.Now().Before(p.next) {
+		return p.next, false
+	}
+	if send() {
+		p.next = time.Now().Add(interval)
+	}
+	return p.next, true
 }
 
 // hostSystem is the machine we run on. openLink and readNeighbours differ by
 // operating system.
 func hostSystem() system {
-	return system{host: readHost, open: openLink, neighbours: readNeighbours}
+	return system{host: readHost, open: openLink, neighbours: readNeighbours, pace: &processPace}
 }
 
 func readHost() (hostView, error) {
@@ -142,6 +197,7 @@ func readHost() (hostView, error) {
 // listens. Interfaces that come up later are not used.
 type Session struct {
 	opt     Options
+	exclude exclusions
 	table   *Table
 	sys     system
 	started time.Time
@@ -154,8 +210,11 @@ type Session struct {
 	noNeighbours atomic.Bool // the neighbour table could not be read
 
 	// Only for the probe goroutine, and for Stop once that has ended.
-	asked map[arpTarget]bool
-	over  map[string]bool // interfaces with addresses beyond the budget
+	asked  map[arpTarget]bool
+	over   map[string]bool // interfaces that had addresses beyond the budget
+	tagged map[string]bool // arpPlan.taggedOnly of the last plan
+	noHost bool            // the interfaces could not be read at some point
+	ended  time.Time
 
 	stop   sync.Once
 	result []Coverage
@@ -170,8 +229,11 @@ type port struct {
 
 	failed atomic.Bool // some socket call failed
 	dead   atomic.Bool // the reader has ended
-	lost   bool        // set before the end of the probe goroutine
-	echoed bool        // only for the probe goroutine
+
+	// Like the last fields of Session.
+	lost      bool
+	noCarrier bool // at some point
+	echoed    bool // the echo request went out
 }
 
 // Start opens a socket on every physical interface, listens on it and starts to
@@ -189,7 +251,8 @@ func start(ctx context.Context, o Options, t *Table, sys system) *Session {
 	if o.ARPPerSecond <= 0 {
 		o.ARPPerSecond = defaultARPPerSecond
 	}
-	s := &Session{opt: o, table: t, sys: sys, started: time.Now(), asked: map[arpTarget]bool{}, over: map[string]bool{}}
+	o.ARPPerSecond = min(o.ARPPerSecond, maxARPPerSecond)
+	s := &Session{opt: o, exclude: readExclusions(o), table: t, sys: sys, started: time.Now(), asked: map[arpTarget]bool{}, over: map[string]bool{}}
 	s.ctx, s.cancel = context.WithCancel(ctx)
 	host, err := sys.host()
 	s.view.Store(&host)
@@ -233,6 +296,7 @@ func start(ctx context.Context, o Options, t *Table, sys system) *Session {
 	s.wg.Go(func() {
 		s.readNeighbours()
 		s.probe()
+		s.ended = time.Now()
 		for _, p := range s.ports {
 			if p.link != nil {
 				p.lost = p.link.dropped()
@@ -273,24 +337,26 @@ func (s *Session) Stop() []Coverage {
 }
 
 func (s *Session) coverage() []Coverage {
-	hasIPv4, hasLinkLocal := map[string]bool{}, map[string]bool{}
+	hasIPv4 := map[string]bool{}
 	host := *s.view.Load()
 	for _, l := range host.links {
 		_, hasIPv4[l.Name] = ownIPv4(l, netip.Addr{})
-		_, hasLinkLocal[l.Name] = ownLinkLocal(l)
 	}
 	for _, target := range s.pending(host) {
 		s.over[target.iface] = true
 	}
-	noEcho := echoExcluded(s.opt)
 	var out []Coverage
 	for _, p := range s.ports {
 		c := Coverage{Interface: p.name, Level: levelPartial, RandomisedMACs: s.table.RandomisedMACs(p.name)}
 		switch {
 		case p.link == nil:
 			c.Level, c.Reason = levelUnavailable, p.reason
-		case p.failed.Load() || s.noNeighbours.Load():
+		case p.failed.Load() || s.noNeighbours.Load() || s.noHost:
 			c.Reason = reasonSocket
+		case p.noCarrier:
+			c.Reason = reasonNoCarrier
+		case s.ended.Sub(s.started) < s.opt.Listen:
+			c.Reason = reasonStoppedEarly
 		case p.lost:
 			c.Reason = reasonDropped
 		case s.table.Dropped(p.name):
@@ -299,8 +365,12 @@ func (s *Session) coverage() []Coverage {
 			c.Reason = reasonNoIPv4
 		case s.over[p.name]:
 			c.Reason = reasonARPBudget
-		case noEcho && hasLinkLocal[p.name]:
+		case s.exclude.any:
 			c.Reason = reasonEchoExcluded
+		case s.tagged[p.name]:
+			c.Reason = reasonTagged
+		case !p.echoed:
+			c.Reason = reasonNoEcho
 		default:
 			c.Level = levelFull
 		}
@@ -379,18 +449,21 @@ func (s *Session) probe() {
 		}
 		if !time.Now().Before(nextRefresh) {
 			queue = nil
-			if host, err := s.sys.host(); err == nil {
+			if host, err := s.sys.host(); err != nil {
+				s.noHost = true // so we do not know our own addresses
+			} else {
 				s.view.Store(&host)
+				s.checkCarrier(host)
 				s.echo(host)
 				queue = s.pending(host)
 			}
 			nextRefresh = time.Now().Add(refreshEvery)
 		}
 		if len(queue) > 0 && !time.Now().Before(nextARP) {
-			if s.ask(queue[0]) {
-				nextARP = time.Now().Add(interval)
+			var ran bool
+			if nextARP, ran = s.sys.pace.do(interval, func() bool { return s.ask(queue[0]) }); ran {
+				queue = queue[1:]
 			}
-			queue = queue[1:]
 		}
 		wake := nextRefresh
 		if len(queue) > 0 && nextARP.Before(wake) {
@@ -400,15 +473,25 @@ func (s *Session) probe() {
 	}
 }
 
+// checkCarrier marks the interfaces that have no carrier now, or are gone.
+func (s *Session) checkCarrier(host hostView) {
+	for _, p := range s.ports {
+		p.noCarrier = p.noCarrier || !slices.ContainsFunc(host.links, func(l netutil.Interface) bool {
+			return l.Name == p.name && l.Index == p.index && l.Running
+		})
+	}
+}
+
 // pending returns the addresses still to ask for, within the budget of the run,
 // and marks the interfaces with more than that.
 func (s *Session) pending(host hostView) []arpTarget {
-	targets, over := arpTargets(s.table, s.opt, host)
-	for iface := range over {
+	plan := arpTargets(s.table, s.opt, host)
+	s.tagged = plan.taggedOnly
+	for iface := range plan.overBudget {
 		s.over[iface] = true
 	}
 	var out []arpTarget
-	for _, target := range targets {
+	for _, target := range plan.targets {
 		switch {
 		case s.asked[target]:
 		case len(s.asked)+len(out) == maxARPTargets:
@@ -421,10 +504,10 @@ func (s *Session) pending(host hostView) []arpTarget {
 }
 
 // ask sends one ARP request, and reports whether it did. An address that an
-// excluded MAC has claimed since the plan was made is left out.
+// excluded device was seen with since the plan was made is left out.
 func (s *Session) ask(target arpTarget) bool {
 	p, l := s.sender(*s.view.Load(), target.iface)
-	if p == nil || s.table.addrsOf(excludedMACs(s.opt))[target.addr] {
+	if p == nil || s.table.heldByExcluded(target.addr, s.exclude) {
 		return false
 	}
 	src, ok := ownIPv4(l, target.addr)
@@ -440,7 +523,7 @@ func (s *Session) ask(target arpTarget) bool {
 
 // echo sends the echo request on each interface that had none yet.
 func (s *Session) echo(host hostView) {
-	if echoExcluded(s.opt) {
+	if s.exclude.any {
 		return
 	}
 	for _, i := range host.links {
@@ -453,14 +536,15 @@ func (s *Session) echo(host hostView) {
 		if !ok || !hasIPv4 {
 			continue
 		}
-		p.echoed = true
 		frame, err := echoRequest(l.MAC, src, rand.IntN(1<<16))
 		if err == nil {
 			err = p.link.send(frame)
 		}
 		if err != nil {
 			p.failed.Store(true)
+			continue
 		}
+		p.echoed = true
 	}
 }
 
@@ -472,7 +556,7 @@ func (s *Session) sender(host hostView, name string) (*port, netutil.Interface) 
 			continue
 		}
 		for _, l := range host.links {
-			if l.Name == name && l.Index == p.index && len(l.MAC) == 6 {
+			if l.Name == name && l.Index == p.index && len(l.MAC) == 6 && l.Running {
 				return p, l
 			}
 		}

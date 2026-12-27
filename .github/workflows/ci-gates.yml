@@ -149,6 +149,15 @@ jobs:
       - name: Out-of-module consumer test
         run: cd tests/consumer && go test ./...
 
+      # They need root, in a network namespace of their own. Built first, so that
+      # root writes nothing into the Go cache. L2_REQUIRE_SOCKETS makes a test
+      # that cannot run fail instead of skip.
+      - name: L2 packet socket tests as root
+        run: |
+          go test -c -o "$RUNNER_TEMP/l2.test" ./internal/l2
+          cd internal/l2
+          sudo L2_REQUIRE_SOCKETS=1 "$RUNNER_TEMP/l2.test" -test.v -test.run '^(TestSessionOnRealSockets|TestDropsAreCounted)$'
+
   # Gate 5 — leak-guard identifier denylist (LIB-04, threat T-9-09).
   # Reddens if ANY private identifier (token list in
   # .github/leak-guard-denylist.txt) appears in a scanned file — source, docs,
@@ -208,9 +217,10 @@ jobs:
   #     itself never links the ipc package (Gate 6b below).
   #   - ipc.Listen( in tools/ipc-refhost/main.go: the reference host the
   #     client tests run against.
-  #   - unix.Bind( in internal/l2/listen_linux.go: the packet socket of L2
-  #     discovery. It receives broadcast and multicast frames, has no port and
-  #     accepts no connection, and is opened only by explicit configuration.
+  #   - unix.Bind( with a SockaddrLinklayer in internal/l2/listen_linux.go: the
+  #     packet socket of L2 discovery. It receives frames of the discovery
+  #     protocols, has no port and accepts no connection, and is opened only by
+  #     explicit configuration.
   # The pattern and allowlist live in tests/ci/eng04.sh so the local negative
   # controls (tests/ci/ipc_gates_test.sh) exercise the same text. Any hit NOT
   # on the allowlist reddens the job, and so does a pinned site that vanished

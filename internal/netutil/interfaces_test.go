@@ -175,13 +175,13 @@ func TestLocalLANNetworksReport(t *testing.T) {
 }
 
 // TestPhysicalInterfacesFrom: the exclusions of the LAN listing, but an
-// interface without an IPv4 address, or without any address, stays in.
+// interface without an IPv4 address, without any address or without a carrier, stays in.
 func TestPhysicalInterfacesFrom(t *testing.T) {
 	t.Parallel()
 	up := net.FlagUp | net.FlagBroadcast
 	views := []ifaceView{
 		{name: "eth1.20", index: 5, flags: up, hw: hwAddr(t, "00:00:5e:00:53:03"), addrs: []*net.IPNet{ifAddr(t, "fe80::3/64")}},
-		{name: "eth1", index: 3, flags: up, hw: hwAddr(t, "00:00:5e:00:53:02")},
+		{name: "eth1", index: 3, flags: up | net.FlagRunning, hw: hwAddr(t, "00:00:5e:00:53:02")},
 		{name: "eth0", index: 2, flags: up, hw: hwAddr(t, "00:00:5e:00:53:01"),
 			addrs: []*net.IPNet{ifAddr(t, "192.0.2.5/24"), ifAddr(t, "fe80::1/64")}},
 		{name: "lo", index: 1, flags: net.FlagUp | net.FlagLoopback, addrs: []*net.IPNet{ifAddr(t, "127.0.0.1/8")}},
@@ -192,7 +192,7 @@ func TestPhysicalInterfacesFrom(t *testing.T) {
 	want := []Interface{
 		{Name: "eth0", Index: 2, MAC: hwAddr(t, "00:00:5e:00:53:01"),
 			Addrs: []netip.Prefix{netip.MustParsePrefix("192.0.2.5/24"), netip.MustParsePrefix("fe80::1/64")}},
-		{Name: "eth1", Index: 3, MAC: hwAddr(t, "00:00:5e:00:53:02")},
+		{Name: "eth1", Index: 3, Running: true, MAC: hwAddr(t, "00:00:5e:00:53:02")},
 		{Name: "eth1.20", Index: 5, MAC: hwAddr(t, "00:00:5e:00:53:03"), Addrs: []netip.Prefix{netip.MustParsePrefix("fe80::3/64")}},
 	}
 	if got := physicalInterfacesFrom(views); !reflect.DeepEqual(got, want) {

@@ -42,9 +42,10 @@ socket that accepts connections.
 
 That is true on every platform. The one socket that receives traffic nobody
 asked for belongs to L2 discovery on Linux, which is off unless the
-configuration explicitly turns it on. It is a packet socket that takes in
-broadcast and multicast frames of a fixed list of discovery protocols (such as
-ARP, DHCP, neighbour discovery, mDNS and LLDP). It has no port, does not use
+configuration explicitly turns it on. It is a packet socket that reads frames of
+a fixed list of discovery protocols (such as ARP, DHCP, neighbour discovery,
+mDNS and LLDP): broadcast and multicast frames, and also unicast frames of these
+protocols that are addressed to this host. It has no port, does not use
 promiscuous mode, and no frame is stored or logged.
 
 Without administrator rights, two other sources still apply:
