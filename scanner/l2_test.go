@@ -604,3 +604,59 @@ func TestExcludedDeviceLeavesNoRows(t *testing.T) {
 		t.Errorf("rows left: %v %v %v", pl.SoftwareInventory, pl.MissingKbs, pl.ConfigurationChecks)
 	}
 }
+
+// TestRefusedAssetDoesNotBlockItsID: one device can have an excluded and an
+// allowed address, and a stage may add it under the same id for each.
+func TestRefusedAssetDoesNotBlockItsID(t *testing.T) {
+	excluded, allowed := sweepOne("mac:"+macA, "10.1.0.7", macA), sweepOne("mac:"+macA, "10.1.0.8", macA)
+	aliased := allowed
+	aliased.NetworkAliases = []payload.NetworkAliasItem{{Address: "10.1.0.7"}}
+	for name, order := range map[string][]payload.AssetItem{
+		"excluded first": {excluded, allowed}, "allowed first": {allowed, excluded}, "retry without the alias": {aliased, allowed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dials := recordDials(t)
+			useL2(t, &fakeL2{})
+			cfg := l2Config()
+			cfg.L2.ExcludePrefixes = []string{"10.1.0.7"}
+			cfg.Replace.Discovery = func(_ context.Context, sc *ScanContext) error {
+				for _, a := range order {
+					err := sc.AddAsset(a)
+					if ok := *a.IPAddress == "10.1.0.8" && len(a.NetworkAliases) == 0; ok != (err == nil) || !ok && !errors.Is(err, ErrOutsideScope) {
+						t.Errorf("AddAsset(%s): %v", *a.IPAddress, err)
+					}
+				}
+				sc.AddMissingKb(payload.MissingKbItem{AssetExternalID: "mac:" + macA})
+				return nil
+			}
+			pl := mustRun(t, cfg)
+			wantIDs(t, pl, "mac:"+macA)
+			wantDials(t, dials(), "10.1.0.8:22")
+			if len(pl.MissingKbs) != 1 {
+				t.Errorf("rows = %v", pl.MissingKbs)
+			}
+		})
+	}
+}
+
+func TestExcludedAddressSendsNoHostEvent(t *testing.T) {
+	countBuiltins(t)
+	useL2(t, &fakeL2{})
+	sweep(host("a", "10.1.0.7"), host("b", "10.1.0.8"))
+	cfg := l2Config()
+	cfg.DetailedEvents = true
+	cfg.L2.ExcludePrefixes = []string{"10.1.0.7"}
+	events, err := collect(t, context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]int{}
+	for _, ev := range events {
+		if ev.Host != nil {
+			seen[ev.Host.IP]++
+		}
+	}
+	if !reflect.DeepEqual(seen, map[string]int{"10.1.0.8": 2}) { // it answered, and its asset
+		t.Errorf("host events = %v", seen)
+	}
+}

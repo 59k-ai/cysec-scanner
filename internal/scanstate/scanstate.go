@@ -43,9 +43,13 @@ type ScanState struct {
 	// exclude reports an asset that must not be recorded, or is nil. See
 	// SetExclude.
 	exclude func(payload.AssetItem) bool
-	// removed holds the ids of removed and refused assets: nothing that names one
+	// removed holds the ids of removed assets: neither an asset nor a row with one
 	// is recorded any more.
 	removed map[string]bool
+	// refused holds the ids of assets that were only refused. Rows with one are
+	// dropped until a valid asset with that id is added; those dropped before that
+	// are not brought back.
+	refused map[string]bool
 	// obs is the optional live-progress observer (set once before stages run).
 	obs *Observer
 }
@@ -164,6 +168,7 @@ func New(payloadType, collectorVersion string) *ScanState {
 		portTargets:    map[string]portTarget{},
 		portScanned:    map[string]bool{},
 		removed:        map[string]bool{},
+		refused:        map[string]bool{},
 	}
 }
 
@@ -190,15 +195,21 @@ func (s *ScanState) excluded(a payload.AssetItem) bool {
 }
 
 // refuse reports whether a must not be added. The rows that name it are then
-// refused too, unless the id belongs to a recorded asset.
+// dropped too, unless the id belongs to a recorded asset. The id stays free: the
+// same device may be added again with an allowed address.
 func (s *ScanState) refuse(a payload.AssetItem) bool {
 	if !s.excluded(a) {
 		return false
 	}
 	if !slices.ContainsFunc(s.pl.Assets, func(b payload.AssetItem) bool { return b.ExternalID == a.ExternalID }) {
-		s.removed[a.ExternalID] = true
+		s.refused[a.ExternalID] = true
 	}
 	return true
+}
+
+// dropsRows reports whether a row that names this asset must not be recorded.
+func (s *ScanState) dropsRows(externalID string) bool {
+	return s.removed[externalID] || s.refused[externalID]
 }
 
 // RemoveAssets removes the assets with these ids, and every row of the payload
@@ -252,6 +263,7 @@ func (s *ScanState) AddAsset(a payload.AssetItem) {
 		return
 	}
 	s.pl.Assets = append(s.pl.Assets, a)
+	delete(s.refused, a.ExternalID)
 	obs := s.obs
 	var cp payload.AssetItem
 	if obs != nil && obs.OnAsset != nil {
@@ -284,6 +296,7 @@ func (s *ScanState) AddAssetIfNew(a payload.AssetItem) bool {
 		}
 	}
 	s.pl.Assets = append(s.pl.Assets, a)
+	delete(s.refused, a.ExternalID)
 	obs := s.obs
 	cp := copyAsset(a)
 	s.mu.Unlock()
@@ -360,7 +373,7 @@ func (s *ScanState) PortScanned(externalID string) bool {
 func (s *ScanState) AddSoftwareInventory(item payload.SoftwareInventoryItem) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.removed[item.AssetExternalID] {
+	if s.dropsRows(item.AssetExternalID) {
 		return
 	}
 	s.pl.SoftwareInventory = append(s.pl.SoftwareInventory, item)
@@ -371,7 +384,7 @@ func (s *ScanState) AddSoftwareInventory(item payload.SoftwareInventoryItem) {
 func (s *ScanState) AddMissingKb(item payload.MissingKbItem) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.removed[item.AssetExternalID] {
+	if s.dropsRows(item.AssetExternalID) {
 		return
 	}
 	s.pl.MissingKbs = append(s.pl.MissingKbs, item)
@@ -383,7 +396,7 @@ func (s *ScanState) AddMissingKb(item payload.MissingKbItem) {
 func (s *ScanState) AddConfigurationCheck(item payload.ConfigurationCheckItem) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.removed[item.AssetExternalID] {
+	if s.dropsRows(item.AssetExternalID) {
 		return
 	}
 	s.pl.ConfigurationChecks = append(s.pl.ConfigurationChecks, item)

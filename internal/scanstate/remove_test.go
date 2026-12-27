@@ -100,3 +100,28 @@ func TestRefusedAddKeepsTheRecordedAsset(t *testing.T) {
 		t.Errorf("rows = %v", rows)
 	}
 }
+
+// TestRefusedIDIsClearedByAValidAdd: only a removed id stays blocked.
+func TestRefusedIDIsClearedByAValidAdd(t *testing.T) {
+	for name, add := range map[string]func(*ScanState, payload.AssetItem){
+		"AddAsset":      (*ScanState).AddAsset,
+		"AddAssetIfNew": func(st *ScanState, a payload.AssetItem) { st.AddAssetIfNew(a) },
+	} {
+		st := New("full", "test")
+		st.SetExclude(func(a payload.AssetItem) bool { return a.Hostname == "secret" })
+		row := func(kb string) { st.AddMissingKb(payload.MissingKbItem{AssetExternalID: "a", KBID: kb}) }
+		add(st, payload.AssetItem{ExternalID: "a", Hostname: "secret"})
+		row("between")
+		add(st, payload.AssetItem{ExternalID: "a"})
+		row("after")
+		if pl := st.Payload(); len(pl.Assets) != 1 || len(pl.MissingKbs) != 1 || pl.MissingKbs[0].KBID != "after" {
+			t.Errorf("%s: assets %v, rows %v", name, pl.Assets, pl.MissingKbs)
+		}
+		st.UpdateAsset("a", func(a *payload.AssetItem) { a.Hostname = "secret" })
+		add(st, payload.AssetItem{ExternalID: "a"})
+		row("removed")
+		if pl := st.Payload(); len(pl.Assets) != 0 || len(pl.MissingKbs) != 0 {
+			t.Errorf("%s after removal: assets %v, rows %v", name, pl.Assets, pl.MissingKbs)
+		}
+	}
+}
