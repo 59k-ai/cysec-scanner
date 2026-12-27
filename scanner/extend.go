@@ -33,6 +33,10 @@ var (
 // A replacement gets none of the Config values of the stage it replaces
 // (Timing, Ports, ProbeFragile): the consumer already has them. A stage that
 // opens its own connections must keep to ScanContext.Scope.
+//
+// A Port replacement that does not call the built-in port stage must mark the
+// assets it did not finish itself ("port_scan" evidence): an asset without that
+// key reads as fully scanned.
 type StageReplacements struct {
 	Discovery   Stage
 	Port        Stage
