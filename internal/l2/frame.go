@@ -30,10 +30,10 @@ type Sighting struct {
 	Probed    bool // an answer to our probe, not unprompted
 	// Unconfirmed is a source address the frame cannot prove local: an IPv4
 	// packet to a subnet broadcast. Zero means none. Hostname in such a sighting
-	// belongs to this address. A consumer may use either only if the same MAC
-	// claims the same address in Addrs of another sighting: a router forwarding a
-	// directed broadcast looks the same, so it must never become a host address
-	// or a probe target by itself.
+	// belongs to this address. Both count only if the same MAC claims the same
+	// address in the Addrs of an ARP or NDP sighting with Probed false. Nothing
+	// else confirms them: a router that forwards a directed broadcast looks the
+	// same, and by proxy ARP it also answers our probe for that address.
 	Unconfirmed netip.Addr
 }
 
