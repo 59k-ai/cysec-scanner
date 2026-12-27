@@ -14,6 +14,7 @@ import (
 	"net"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -39,16 +40,21 @@ func ReverseDNS(ctx context.Context, ip string, timeout time.Duration) string {
 	return sanitizeHostname(names[0])
 }
 
+// SanitizeHostname is the hostname sanitiser for names learned outside this
+// package, such as from discovery frames.
+func SanitizeHostname(name string) string { return sanitizeHostname(name) }
+
 // sanitizeHostname makes an untrusted hostname safe to carry on an asset: it
 // trims surrounding whitespace and the trailing root dot, strips control
-// characters (bytes below 0x20 and DEL), and caps the length without splitting a
-// multi-byte rune. An all-control-character name collapses to "".
+// characters (C0, DEL and C1), format characters (Cf: bidirectional overrides,
+// zero-width) and the Unicode line and paragraph separators, and caps the length
+// without splitting a multi-byte rune. A name of only those collapses to "".
 func sanitizeHostname(name string) string {
 	name = strings.TrimSuffix(strings.TrimSpace(name), ".")
 	var b strings.Builder
 	for _, r := range name {
-		if r < 0x20 || r == 0x7f {
-			continue // strip control characters
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
+			continue // strip what could rewrite a log line or a display
 		}
 		if b.Len()+utf8.RuneLen(r) > maxHostnameLen {
 			break // length cap, rune-aware

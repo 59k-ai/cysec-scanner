@@ -1,0 +1,12 @@
+# Written by hand (RFC 7042 documentation MACs); not a capture.
+# Ethernet: destination, source, type/length
+00 00 5e 00 53 02 00 00 5e 00 53 01 08 00
+# IPv4 header
+45 00 00 4b 00 01 00 00 ff 11 26 23 c0 a8 0a 28
+c0 a8 0a 05
+# UDP header (no checksum)
+14 eb c3 50 00 37 00 00
+# DNS: header and records
+00 00 80 00 00 01 00 01 00 00 00 00 0d 77 6f 72
+6b 73 74 61 74 69 6f 6e 2d 37 00 00 01 00 01 c0
+0c 00 01 00 01 00 00 00 78 00 04 c0 a8 0a 28

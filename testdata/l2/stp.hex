@@ -1,0 +1,9 @@
+# Written by hand (RFC 7042 documentation MACs); not a capture.
+# Ethernet: destination, source, type/length
+01 80 c2 00 00 00 00 00 5e 00 53 01 00 26
+# LLC: spanning tree
+42 42 03
+# configuration BPDU
+00 00 00 00 00 80 00 00 00 5e 00 53 a0 00 00 00
+00 80 00 00 00 5e 00 53 a0 80 01 00 00 14 00 02
+00 0f 00

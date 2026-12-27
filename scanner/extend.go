@@ -37,6 +37,12 @@ var (
 // A Port replacement that does not call the built-in port stage must mark the
 // assets it did not finish itself ("port_scan" evidence): an asset without that
 // key reads as fully scanned.
+//
+// With Config.L2 the recorded assets include hosts outside Scope. A Port
+// replacement asks ScanContext.PortTarget where to connect for each asset, and
+// calls RecordOpenPorts for each it finished, also without a port. An IPv6 host
+// that L2 discovery found is reported as not scanned if the replacement says
+// nothing about it.
 type StageReplacements struct {
 	Discovery   Stage
 	Port        Stage
@@ -72,7 +78,8 @@ func (sc *ScanContext) Scope() []string {
 // when the IP address or any alias address is outside Scope, or is not a plain
 // IP address. It returns ErrAssetExists when a recorded asset has the same
 // ExternalID or the same IPAddress, compared in canonical form, so one host
-// cannot be recorded under two ids. Aliases do not count, and neither does an
+// cannot be recorded under two ids. An asset that L2Config excludes counts as
+// outside Scope. Aliases do not count, and neither does an
 // IPv6 link-local address: two devices on two links may both have it, so there
 // only the ExternalID decides. A refused asset leaves no trace.
 //
@@ -104,6 +111,9 @@ func (sc *ScanContext) AddAsset(a payload.AssetItem) error {
 	}
 	a.NetworkAliases = aliases
 	if !sc.st.AddAssetIfNew(a) {
+		if sc.st.Excluded(a) {
+			return fmt.Errorf("asset %q: %w: it is excluded", a.ExternalID, ErrOutsideScope)
+		}
 		return fmt.Errorf("%w: external id %q or its address", ErrAssetExists, a.ExternalID)
 	}
 	return nil
@@ -122,6 +132,20 @@ func (sc *ScanContext) approvedAddress(s string) (string, error) {
 	return addr.Unmap().String(), nil
 }
 
+// PortTarget returns the address a port stage connects to for a recorded asset,
+// or the port_scan_reason why it must not connect to it; one of them is empty.
+// The built-in stage follows the same answer. The address is the asset's own if
+// it is in Scope. For an IPv6 host that L2 discovery found on the link it can be
+// outside Scope, and has a zone if it is link-local: fe80::1%eth0. Both are empty
+// for an unknown externalID.
+func (sc *ScanContext) PortTarget(externalID string) (dialAddress, skipReason string) {
+	a, ok := sc.st.Asset(externalID)
+	if !ok {
+		return "", ""
+	}
+	return portscan.Target(sc.st, a, sc.inScope)
+}
+
 // inScope reports whether addr lies in the prefixes the guard approved.
 func (sc *ScanContext) inScope(addr netip.Addr) bool {
 	return scope.Contains(sc.approved, addr)
@@ -135,9 +159,12 @@ func (sc *ScanContext) inScope(addr netip.Addr) bool {
 // empty fields are filled in, and a service identity that names its source
 // replaces one that does not; use UpdateAsset for any other preference.
 //
-// It returns ErrAssetNotFound for an unknown externalID and ErrOutsideScope for
-// an asset whose address is outside Scope or that has no address. An error
-// means nothing was recorded. An empty list changes nothing. It does not touch
+// It returns ErrAssetNotFound for an unknown externalID. It returns
+// ErrOutsideScope for an asset that PortTarget gives a skip reason for: one
+// without an address, outside Scope, or with an address in Scope that was seen
+// only in another VLAN, where the ports would be those of another machine. An
+// error means nothing was recorded. An empty list says that the asset was scanned
+// and has no open port; it changes nothing else. It does not touch
 // the port_scan evidence keys: the caller knows whether its scan was complete.
 // Banners recorded after the fingerprint stage are classified but no longer
 // matched against its database. Safe for concurrent stages.
@@ -157,7 +184,14 @@ func (sc *ScanContext) RecordOpenPorts(externalID string, ports []OpenPort) erro
 		s.Port = p.Port
 		found = append(found, portscan.Found{Service: s, Banner: p.Banner})
 	}
+	dial, skip := sc.st.PortTarget(externalID)
 	known, err := portscan.Record(sc.st, externalID, found, func(a *payload.AssetItem) error {
+		if skip != "" { // the address may lead to another machine
+			return fmt.Errorf("asset %q: %w: %s", externalID, ErrOutsideScope, skip)
+		}
+		if dial != "" { // this engine saw the host on the link
+			return nil
+		}
 		if a.IPAddress == nil || *a.IPAddress == "" {
 			return fmt.Errorf("asset %q: %w: no address", externalID, ErrOutsideScope)
 		}
@@ -172,6 +206,7 @@ func (sc *ScanContext) RecordOpenPorts(externalID string, ports []OpenPort) erro
 	if !known {
 		return fmt.Errorf("%w: %q", ErrAssetNotFound, externalID)
 	}
+	sc.st.SetPortScanned(externalID)
 	return nil
 }
 

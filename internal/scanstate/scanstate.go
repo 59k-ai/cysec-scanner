@@ -37,6 +37,19 @@ type ScanState struct {
 	// portTargets is OFF-WIRE state keyed by asset external_id: where the port
 	// stage connects for an asset, or why it does not. See SetPortTarget.
 	portTargets map[string]portTarget
+	// portScanned is OFF-WIRE state: the assets whose ports were probed. See
+	// SetPortScanned.
+	portScanned map[string]bool
+	// exclude reports an asset that must not be recorded, or is nil. See
+	// SetExclude.
+	exclude func(payload.AssetItem) bool
+	// removed holds the ids of removed assets: neither an asset nor a row with one
+	// is recorded any more.
+	removed map[string]bool
+	// refused holds the ids of assets that were only refused. Rows with one are
+	// dropped until a valid asset with that id is added; those dropped before that
+	// are not brought back.
+	refused map[string]bool
 	// obs is the optional live-progress observer (set once before stages run).
 	obs *Observer
 }
@@ -153,14 +166,104 @@ func New(payloadType, collectorVersion string) *ScanState {
 		pl:             payload.NewEmpty(payloadType, collectorVersion),
 		serviceBanners: map[string]map[int]string{},
 		portTargets:    map[string]portTarget{},
+		portScanned:    map[string]bool{},
+		removed:        map[string]bool{},
+		refused:        map[string]bool{},
 	}
+}
+
+// SetExclude installs a rule for assets that must leave no trace: one that
+// matches is not added, and one that matches after an update is removed as by
+// RemoveAssets, both without a call to OnAsset. Call it once before any stage runs. fn runs under
+// the lock, so it must not call back into ScanState.
+func (s *ScanState) SetExclude(fn func(payload.AssetItem) bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.exclude = fn
+}
+
+// Excluded reports whether the rule of SetExclude matches a, or an asset with its
+// ExternalID was removed.
+func (s *ScanState) Excluded(a payload.AssetItem) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.excluded(a)
+}
+
+func (s *ScanState) excluded(a payload.AssetItem) bool {
+	return s.removed[a.ExternalID] || s.exclude != nil && s.exclude(a)
+}
+
+// refuse reports whether a must not be added. The rows that name it are then
+// dropped too, unless the id belongs to a recorded asset. The id stays free: the
+// same device may be added again with an allowed address.
+func (s *ScanState) refuse(a payload.AssetItem) bool {
+	if !s.excluded(a) {
+		return false
+	}
+	if !slices.ContainsFunc(s.pl.Assets, func(b payload.AssetItem) bool { return b.ExternalID == a.ExternalID }) {
+		s.refused[a.ExternalID] = true
+	}
+	return true
+}
+
+// dropsRows reports whether a row that names this asset must not be recorded.
+func (s *ScanState) dropsRows(externalID string) bool {
+	return s.removed[externalID] || s.refused[externalID]
+}
+
+// RemoveAssets removes the assets with these ids, and every row of the payload
+// that names one. Later assets and rows with such an id are ignored.
+func (s *ScanState) RemoveAssets(externalIDs []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.remove(externalIDs...)
+}
+
+// remove builds new slices, so that a snapshot handed out before keeps its
+// content.
+func (s *ScanState) remove(externalIDs ...string) {
+	if len(externalIDs) == 0 {
+		return
+	}
+	gone := map[string]bool{}
+	for _, id := range externalIDs {
+		gone[id], s.removed[id] = true, true
+		delete(s.serviceBanners, id)
+		delete(s.portTargets, id)
+		delete(s.portScanned, id)
+	}
+	p := &s.pl
+	p.Assets = without(p.Assets, gone, func(r payload.AssetItem) string { return r.ExternalID })
+	p.ServiceExposures = without(p.ServiceExposures, gone, func(r payload.ServiceExposureItem) string { return r.AssetExternalID })
+	p.Vulnerabilities = without(p.Vulnerabilities, gone, func(r payload.VulnerabilityItem) string { return r.AssetExternalID })
+	p.ConfigurationChecks = without(p.ConfigurationChecks, gone, func(r payload.ConfigurationCheckItem) string { return r.AssetExternalID })
+	p.SoftwareInventory = without(p.SoftwareInventory, gone, func(r payload.SoftwareInventoryItem) string { return r.AssetExternalID })
+	p.MissingKbs = without(p.MissingKbs, gone, func(r payload.MissingKbItem) string { return r.AssetExternalID })
+	p.TLSProbes = without(p.TLSProbes, gone, func(r payload.TLSProbeItem) string { return r.AssetExternalID })
+}
+
+// without returns the rows whose id is not in gone, in a new slice.
+func without[T any](rows []T, gone map[string]bool, id func(T) string) []T {
+	kept := make([]T, 0, len(rows))
+	for _, r := range rows {
+		if !gone[id(r)] {
+			kept = append(kept, r)
+		}
+	}
+	return kept
 }
 
 // AddAsset appends one discovered asset to the accumulated payload. Safe for
 // concurrent callers.
 func (s *ScanState) AddAsset(a payload.AssetItem) {
 	s.mu.Lock()
+	if s.refuse(a) {
+		s.mu.Unlock()
+		return
+	}
 	s.pl.Assets = append(s.pl.Assets, a)
+	delete(s.refused, a.ExternalID)
 	obs := s.obs
 	var cp payload.AssetItem
 	if obs != nil && obs.OnAsset != nil {
@@ -175,11 +278,16 @@ func (s *ScanState) AddAsset(a payload.AssetItem) {
 // AddAssetIfNew is AddAsset for an asset that may already be recorded: it
 // reports false, and changes nothing, when an asset has the same ExternalID or
 // the same primary address (see primaryAddress; aliases do not count). The check
-// and the append are one step under the lock. The asset is copied.
+// and the append are one step under the lock. The asset is copied. An excluded
+// asset is refused the same way.
 func (s *ScanState) AddAssetIfNew(a payload.AssetItem) bool {
 	a = copyAsset(a)
 	addr := primaryAddress(a)
 	s.mu.Lock()
+	if s.refuse(a) {
+		s.mu.Unlock()
+		return false
+	}
 	for i := range s.pl.Assets {
 		known := &s.pl.Assets[i]
 		if known.ExternalID == a.ExternalID || (addr.IsValid() && primaryAddress(*known) == addr) {
@@ -188,6 +296,7 @@ func (s *ScanState) AddAssetIfNew(a payload.AssetItem) bool {
 		}
 	}
 	s.pl.Assets = append(s.pl.Assets, a)
+	delete(s.refused, a.ExternalID)
 	obs := s.obs
 	cp := copyAsset(a)
 	s.mu.Unlock()
@@ -242,6 +351,20 @@ func (s *ScanState) PortTarget(externalID string) (dialAddress, skipReason strin
 	return t.dialAddress, t.skipReason
 }
 
+// SetPortScanned records that ports of an asset were probed, whatever was found.
+func (s *ScanState) SetPortScanned(externalID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.portScanned[externalID] = true
+}
+
+// PortScanned reports whether SetPortScanned was called for an asset.
+func (s *ScanState) PortScanned(externalID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.portScanned[externalID]
+}
+
 // AddSoftwareInventory appends one installed-software row to the accumulated
 // payload's top-level software_inventory slice. It mirrors AddAsset exactly
 // (mutex-guarded append) and is safe for concurrent callers. The later scanning
@@ -250,6 +373,9 @@ func (s *ScanState) PortTarget(externalID string) (dialAddress, skipReason strin
 func (s *ScanState) AddSoftwareInventory(item payload.SoftwareInventoryItem) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.dropsRows(item.AssetExternalID) {
+		return
+	}
 	s.pl.SoftwareInventory = append(s.pl.SoftwareInventory, item)
 }
 
@@ -258,6 +384,9 @@ func (s *ScanState) AddSoftwareInventory(item payload.SoftwareInventoryItem) {
 func (s *ScanState) AddMissingKb(item payload.MissingKbItem) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.dropsRows(item.AssetExternalID) {
+		return
+	}
 	s.pl.MissingKbs = append(s.pl.MissingKbs, item)
 }
 
@@ -267,6 +396,9 @@ func (s *ScanState) AddMissingKb(item payload.MissingKbItem) {
 func (s *ScanState) AddConfigurationCheck(item payload.ConfigurationCheckItem) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.dropsRows(item.AssetExternalID) {
+		return
+	}
 	s.pl.ConfigurationChecks = append(s.pl.ConfigurationChecks, item)
 }
 
@@ -309,6 +441,46 @@ func (s *ScanState) Assets() []payload.AssetItem {
 	return append([]payload.AssetItem(nil), s.pl.Assets...)
 }
 
+// Asset returns the asset with this ExternalID, a shallow copy as in Assets.
+func (s *ScanState) Asset(externalID string) (payload.AssetItem, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.pl.Assets {
+		if s.pl.Assets[i].ExternalID == externalID {
+			return s.pl.Assets[i], true
+		}
+	}
+	return payload.AssetItem{}, false
+}
+
+// UpdateAssets is UpdateAsset for many assets in one pass: fn gets each asset and
+// reports whether it changed it. An asset keeps its ExternalID. One that the
+// rule of SetExclude matches after its change is removed.
+func (s *ScanState) UpdateAssets(fn func(*payload.AssetItem) bool) {
+	var changed []payload.AssetItem
+	obs := func() *Observer {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		var gone []string
+		for i := range s.pl.Assets {
+			a := &s.pl.Assets[i]
+			if !fn(a) {
+				continue
+			}
+			if s.excluded(*a) {
+				gone = append(gone, a.ExternalID)
+			} else if s.obs != nil && s.obs.OnAsset != nil {
+				changed = append(changed, copyAsset(*a))
+			}
+		}
+		s.remove(gone...)
+		return s.obs
+	}()
+	for _, a := range changed {
+		obs.OnAsset(a)
+	}
+}
+
 // UpdateAsset locates the accumulated asset whose ExternalID matches and applies
 // fn to it in place under lock; it is a no-op when no asset matches. This is the
 // merge seam a later stage uses to enrich a discovered asset (add services,
@@ -342,6 +514,10 @@ func (s *ScanState) UpdateAssetBanners(externalID string, fn func(a *payload.Ass
 			}
 			if err := fn(&s.pl.Assets[i], banners); err != nil {
 				return nil, payload.AssetItem{}, true, err
+			}
+			if s.excluded(s.pl.Assets[i]) {
+				s.remove(externalID)
+				return nil, payload.AssetItem{}, true, nil
 			}
 			if len(banners) > 0 {
 				s.serviceBanners[externalID] = banners

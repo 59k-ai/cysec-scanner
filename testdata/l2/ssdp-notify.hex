@@ -1,0 +1,14 @@
+# Written by hand (RFC 7042 documentation MACs); not a capture.
+# Ethernet: destination, source, type/length
+01 00 5e 7f ff fa 00 00 5e 00 53 01 08 00
+# IPv4 header
+45 00 00 5e 00 01 00 00 ff 11 00 af c0 a8 0a 3c
+ef ff ff fa
+# UDP header (no checksum)
+c0 00 07 6c 00 4a 00 00
+# SSDP NOTIFY
+4e 4f 54 49 46 59 20 2a 20 48 54 54 50 2f 31 2e
+31 0d 0a 48 4f 53 54 3a 20 32 33 39 2e 32 35 35
+2e 32 35 35 2e 32 35 30 3a 31 39 30 30 0d 0a 4e
+54 53 3a 20 73 73 64 70 3a 61 6c 69 76 65 0d 0a
+0d 0a

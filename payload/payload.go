@@ -105,6 +105,25 @@ type ScanScope struct {
 	// explicit scope never sets it. No schema version has a key for it, hence
 	// json:"-".
 	AutoDetectFallback bool `json:"-"`
+	// L2 is what L2 discovery saw of each physical interface, by name. nil means
+	// it was off; empty means it had no interface, or the run ended before it
+	// started. json:"-" for the same reason.
+	L2 []L2Coverage `json:"-"`
+}
+
+// L2Coverage says how much of the network segment behind one interface L2
+// discovery saw. An empty Interface means the interfaces could not be listed.
+type L2Coverage struct {
+	Interface string
+	Level     string // full, partial or unavailable
+	// Reason is empty for full. Otherwise it is one of no_permission,
+	// platform_limited, socket_error, no_carrier, stopped_early, frames_dropped,
+	// table_full, no_ipv4_address, arp_budget, echo_excluded, tagged_ranges and
+	// no_ipv6_echo.
+	Reason string
+	// RandomisedMACs is how many devices with a made-up MAC address were seen, as
+	// phones have. Without an address in the scope they are not in the assets.
+	RandomisedMACs int
 }
 
 // ScanMetadata records the pinned fingerprint-database versions used for a scan

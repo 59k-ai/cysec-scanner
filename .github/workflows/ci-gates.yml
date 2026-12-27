@@ -149,6 +149,20 @@ jobs:
       - name: Out-of-module consumer test
         run: cd tests/consumer && go test ./...
 
+      # They need root, in a network namespace of their own. Built first, so that
+      # root writes nothing into the Go cache. L2_REQUIRE_SOCKETS makes a test
+      # that cannot run fail instead of skip.
+      - name: L2 packet socket tests as root
+        run: |
+          go test -c -o "$RUNNER_TEMP/l2.test" ./internal/l2
+          cd internal/l2
+          st=0
+          sudo L2_REQUIRE_SOCKETS=1 "$RUNNER_TEMP/l2.test" -test.v -test.run '^(TestSessionOnRealSockets|TestDropsAreCounted)$' > "$RUNNER_TEMP/l2.log" 2>&1 || st=$?
+          cat "$RUNNER_TEMP/l2.log"
+          test "$st" -eq 0
+          # -test.run that matches nothing passes, so look for both tests.
+          bash ../../tests/ci/check_test_log.sh "$RUNNER_TEMP/l2.log" TestSessionOnRealSockets TestDropsAreCounted
+
   # Gate 5 — leak-guard identifier denylist (LIB-04, threat T-9-09).
   # Reddens if ANY private identifier (token list in
   # .github/leak-guard-denylist.txt) appears in a scanned file — source, docs,
@@ -183,8 +197,8 @@ jobs:
           echo "LEAKGUARD_CLEAN"
 
   # Gate 6 — ENG-04 no-inbound-socket grep (LIB-04 / LIB-06, threat T-9-10).
-  # The read-only engine must open NO inbound/listening socket under any stage
-  # ordering. The gate greps every shipped non-test Go source (git ls-files
+  # The read-only engine must open NO socket that accepts connections under any
+  # stage ordering. The gate greps every shipped non-test Go source (git ls-files
   # '*.go' minus *_test.go and minus the out-of-module tests/consumer tree) for
   # EVERY listener constructor form — net.Listen(/ListenTCP/ListenUDP/
   # ListenIP/ListenPacket/ListenUnix/ListenMulticastUDP/FileListener/
@@ -208,6 +222,10 @@ jobs:
   #     itself never links the ipc package (Gate 6b below).
   #   - ipc.Listen( in tools/ipc-refhost/main.go: the reference host the
   #     client tests run against.
+  #   - unix.Bind( with a SockaddrLinklayer in internal/l2/listen_linux.go: the
+  #     packet socket of L2 discovery. It receives frames of the discovery
+  #     protocols, has no port and accepts no connection, and is opened only by
+  #     explicit configuration.
   # The pattern and allowlist live in tests/ci/eng04.sh so the local negative
   # controls (tests/ci/ipc_gates_test.sh) exercise the same text. Any hit NOT
   # on the allowlist reddens the job, and so does a pinned site that vanished
@@ -414,6 +432,21 @@ jobs:
           TestPipeFirstInstance TestPipeSDDL TestPipeRejectRemote
           TestPeerWindowsAdmin TestPeerWindowsRestrictedRefused
           TestImpersonationThreadDiscipline TestHostEndToEnd
+
+      - name: go vet ./internal/l2
+        run: go vet ./internal/l2
+
+      - name: go test ./internal/l2 (real neighbour table)
+        run: |
+          st=0
+          go test ./internal/l2 -count=1 -v > l2-test.log 2>&1 || st=$?
+          cat l2-test.log
+          test "$st" -eq 0
+
+      - name: Assert the Windows L2 sentinels passed and no "--- SKIP" line
+        run: >-
+          bash tests/ci/check_test_log.sh l2-test.log
+          TestWindowsNeighbourTable TestWindowsEchoSocket TestReducedSession
 
   # Gate 11 — macOS local-socket leg: the explicit macOS validation of AF_UNIX
   # plus LOCAL_PEERCRED. The unprivileged run proves the path policy, the

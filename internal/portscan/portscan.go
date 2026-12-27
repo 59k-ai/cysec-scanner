@@ -57,6 +57,9 @@ type Options struct {
 	// rewritten an asset's address, so the stage checks again before it connects.
 	// nil (tests of this package only) means every asset address is approved.
 	InScope func(netip.Addr) bool
+	// Dial opens the connections; nil means net.Dialer. For tests that need the
+	// addresses.
+	Dial func(ctx context.Context, network, address string) (net.Conn, error)
 }
 
 // probe is the injectable connect-probe seam, mirroring discovery's sweep seam so
@@ -102,7 +105,7 @@ func Run(ctx context.Context, st *scanstate.ScanState, caps capabilities.Capabil
 	// Build the flat (asset,host,port) work list from each asset's IP × ports.
 	var items []workItem
 	for _, a := range assets {
-		host, skipReason := target(st, a, opts.InScope)
+		host, skipReason := Target(st, a, opts.InScope)
 		if skipReason != "" {
 			markNotScanned(st, a.ExternalID, skipReason)
 			continue
@@ -113,6 +116,13 @@ func Run(ctx context.Context, st *scanstate.ScanState, caps capabilities.Capabil
 	}
 	if len(items) == 0 {
 		return nil
+	}
+
+	probe := probe
+	if opts.Dial != nil {
+		probe = func(ctx context.Context, host string, port int, tier Tier) (probeOutcome, bannerResult) {
+			return probeWith(ctx, opts.Dial, host, port, tier)
+		}
 	}
 
 	// One shared token bucket (scan-wide PPS ceiling, D-04), one bounded worker
@@ -212,14 +222,14 @@ func Run(ctx context.Context, st *scanstate.ScanState, caps capabilities.Capabil
 	return nil
 }
 
-// target returns the address to connect to for one asset, or the
+// Target returns the address to connect to for one asset, or the
 // port_scan_reason why it must not be scanned.
 //
 // The port target wins over the asset's address. It may lie outside the approved
 // scope, because an engine stage sets it for a host it saw on the link itself
 // (scanstate.SetPortTarget), but never in public address space the guard did not
 // approve. An asset's own address has to be in scope.
-func target(st *scanstate.ScanState, a payload.AssetItem, inScope func(netip.Addr) bool) (host, skipReason string) {
+func Target(st *scanstate.ScanState, a payload.AssetItem, inScope func(netip.Addr) bool) (host, skipReason string) {
 	dial, skip := st.PortTarget(a.ExternalID)
 	if skip != "" {
 		return "", skip
@@ -262,15 +272,13 @@ func markNotScanned(st *scanstate.ScanState, externalID, reason string) {
 // scanned. It is for a run that was interrupted before the port stage started:
 // an asset without the note reads as scanned.
 func MarkUnreached(st *scanstate.ScanState) {
-	for _, a := range st.Assets() {
-		_, _ = st.UpdateAssetBanners(a.ExternalID, func(a *payload.AssetItem, _ map[int]string) error {
-			if gapStatus(a) != "" {
-				return errUnchanged
-			}
-			setInterrupted(a, false)
-			return nil
-		})
-	}
+	st.UpdateAssets(func(a *payload.AssetItem) bool {
+		if gapStatus(a) != "" {
+			return false
+		}
+		setInterrupted(a, false)
+		return true
+	})
 }
 
 // gapStatus returns the asset's port_scan value, "" when it has none.
@@ -323,6 +331,9 @@ func finalizeAsset(st *scanstate.ScanState, externalID string, ports []openPort,
 			Service: payload.ServiceItem{Port: op.port, TLSVersion: op.banner.TLSVersion},
 			Banner:  op.banner.Text,
 		})
+	}
+	if probed > 0 {
+		st.SetPortScanned(externalID)
 	}
 	_, _ = st.UpdateAssetBanners(externalID, func(a *payload.AssetItem, banners map[int]string) error {
 		complete := probed == total
@@ -407,7 +418,11 @@ func serviceIdentityProvenance(services []payload.ServiceItem) map[string]string
 // a discrete argument (no shell), so there is no injection surface.
 func dialProbe(ctx context.Context, host string, port int, tier Tier) (probeOutcome, bannerResult) {
 	d := net.Dialer{Timeout: tier.ConnectTimeout}
-	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	return probeWith(ctx, d.DialContext, host, port, tier)
+}
+
+func probeWith(ctx context.Context, dial func(ctx context.Context, network, address string) (net.Conn, error), host string, port int, tier Tier) (probeOutcome, bannerResult) {
+	conn, err := dial(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
 		return classifyDialError(err), bannerResult{}
 	}
