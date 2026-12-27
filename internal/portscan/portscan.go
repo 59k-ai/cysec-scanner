@@ -28,6 +28,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"os"
 	"sort"
 	"strconv"
@@ -41,6 +42,7 @@ import (
 	"github.com/59k-ai/cysec-scanner/internal/oui"
 	"github.com/59k-ai/cysec-scanner/payload"
 	"github.com/59k-ai/cysec-scanner/internal/scanstate"
+	"github.com/59k-ai/cysec-scanner/internal/scope"
 )
 
 // Options carries the resolved per-scan settings: the timing tier (load budget)
@@ -48,6 +50,11 @@ import (
 type Options struct {
 	Tier  Tier
 	Ports []int
+	// InScope reports whether the scan scope guard approved an address. The
+	// engine always sets it: an earlier stage may have been replaced or may have
+	// rewritten an asset's address, so the stage checks again before it connects.
+	// nil (tests of this package only) means every asset address is approved.
+	InScope func(netip.Addr) bool
 }
 
 // probe is the injectable connect-probe seam, mirroring discovery's sweep seam so
@@ -78,6 +85,8 @@ type workItem struct {
 // fully-degraded run still yields a complete, strict-valid payload. Each open
 // port becomes exactly one ServiceItem under its asset, emitted in ascending port
 // order, and a merged classification is written back under the accumulator lock.
+// An asset the stage does not probe (no address, outside the scope, or skipped by
+// its port target) carries the reason in its evidence.
 func Run(ctx context.Context, st *scanstate.ScanState, caps capabilities.Capabilities, opts Options) error {
 	_ = caps // capabilities reserved for later privileged probe paths
 
@@ -89,11 +98,13 @@ func Run(ctx context.Context, st *scanstate.ScanState, caps capabilities.Capabil
 	// Build the flat (asset,host,port) work list from each asset's IP × ports.
 	var items []workItem
 	for _, a := range assets {
-		if a.IPAddress == nil || *a.IPAddress == "" {
+		host, skipReason := target(st, a, opts.InScope)
+		if skipReason != "" {
+			markNotScanned(st, a.ExternalID, skipReason)
 			continue
 		}
 		for _, p := range opts.Ports {
-			items = append(items, workItem{assetID: a.ExternalID, host: *a.IPAddress, port: p})
+			items = append(items, workItem{assetID: a.ExternalID, host: host, port: p})
 		}
 	}
 	if len(items) == 0 {
@@ -187,63 +198,77 @@ func Run(ctx context.Context, st *scanstate.ScanState, caps capabilities.Capabil
 	return nil
 }
 
-// finalizeAsset builds the sorted service list and classification verdict for one
-// asset's open ports and merges them into the accumulator.
-func finalizeAsset(st *scanstate.ScanState, externalID string, ports []openPort) {
-	sort.Slice(ports, func(i, j int) bool { return ports[i].port < ports[j].port })
+// target returns the address to connect to for one asset, or the
+// port_scan_reason why it must not be scanned.
+//
+// The port target wins over the asset's address. It may lie outside the approved
+// scope, because an engine stage sets it for a host it saw on the link itself
+// (scanstate.SetPortTarget), but never in public address space the guard did not
+// approve. An asset's own address has to be in scope.
+func target(st *scanstate.ScanState, a payload.AssetItem, inScope func(netip.Addr) bool) (host, skipReason string) {
+	dial, skip := st.PortTarget(a.ExternalID)
+	if skip != "" {
+		return "", skip
+	}
+	if dial == "" {
+		if a.IPAddress == nil || *a.IPAddress == "" {
+			return "", payload.PortScanReasonNoAddress
+		}
+		if inScope == nil {
+			return *a.IPAddress, ""
+		}
+	}
+	text := dial
+	if text == "" {
+		text = *a.IPAddress
+	}
+	addr, err := netip.ParseAddr(text)
+	if err != nil {
+		return "", payload.PortScanReasonNoAddress
+	}
+	addr = addr.Unmap()
+	switch {
+	case inScope != nil && inScope(addr):
+	case !scope.IsPrivate(addr):
+		return "", payload.PortScanReasonPublicAddress
+	case dial == "":
+		return "", payload.PortScanReasonForeignRange
+	}
+	return addr.String(), ""
+}
 
-	openPorts := make([]int, 0, len(ports))
-	bannersByPort := map[int]bannerResult{}
-	services := make([]payload.ServiceItem, 0, len(ports))
+// markNotScanned records on the asset that the stage left it out, and why.
+func markNotScanned(st *scanstate.ScanState, externalID, reason string) {
+	st.UpdateAsset(externalID, func(a *payload.AssetItem) {
+		c := scanstate.CopyClassification(a.Classification)
+		if c == nil {
+			c = &payload.ClassificationEvidence{AssetType: assetTypeUnknown, SecurityFlags: []string{}}
+			if a.AssetType != "" {
+				c.AssetType = a.AssetType
+			}
+		}
+		if c.Evidence == nil {
+			c.Evidence = map[string]string{}
+		}
+		c.Evidence[payload.EvidencePortScan] = payload.PortScanNotScanned
+		c.Evidence[payload.EvidencePortScanReason] = reason
+		a.Classification = c
+	})
+}
+
+// finalizeAsset hands one asset's open ports, as probed by this stage, to the
+// shared merge (see mergeOpenPorts).
+func finalizeAsset(st *scanstate.ScanState, externalID string, ports []openPort) {
+	found := make([]Found, 0, len(ports))
 	for _, op := range ports {
-		openPorts = append(openPorts, op.port)
-		bannersByPort[op.port] = op.banner
-		product, version := parseServiceIdentity(op.port, op.banner)
-		services = append(services, payload.ServiceItem{
-			Port:           op.port,
-			Protocol:       "tcp",
-			ServiceName:    serviceNameByPort[op.port],
-			ExposureLevel:  "internal",
-			TLSVersion:     op.banner.TLSVersion,
-			Product:        product,
-			ServiceVersion: version,
+		found = append(found, Found{
+			Service: payload.ServiceItem{Port: op.port, TLSVersion: op.banner.TLSVersion},
+			Banner:  op.banner.Text,
 		})
 	}
-
-	// Single aggregated product/OS hint by ascending-port precedence (D-10): the
-	// lowest-numbered open port supplying a non-empty hint wins.
-	productHint, osCue := aggregateHints(openPorts, func(p int) (string, string) {
-		return bannerHints(p, bannersByPort[p])
-	})
-
-	textBanners := map[int]string{}
-	for p, b := range bannersByPort {
-		textBanners[p] = b.Text
-	}
-
-	// Stash the already-captured text banners on the off-wire side-channel so the
-	// fingerprint stage can match them without a second dial. A pure addition: it
-	// does not change the classify/merge behavior below, and raw banners never
-	// reach the wire payload.
-	st.SetServiceBanners(externalID, textBanners)
-
-	st.UpdateAsset(externalID, func(a *payload.AssetItem) {
-		in := classifyInput{
-			OpenPorts:        openPorts,
-			Banners:          textBanners,
-			ProductHint:      productHint,
-			OSCue:            osCue,
-			OUIVendor:        vendorFor(a.MACAddress),
-			ExistingEvidence: existingEvidence(a),
-		}
-		a.Services = mergeServices(a.Services, services)
-		mergeVerdict(a, classify(in))
-		// Service-identity provenance rides the classification evidence map, never
-		// a new wire field (D-07/D-08/D-12). mergeVerdict already made Evidence
-		// non-nil, so these keys land safely.
-		for k, v := range serviceIdentityProvenance(services) {
-			a.Classification.Evidence[k] = v
-		}
+	_, _ = st.UpdateAssetBanners(externalID, func(a *payload.AssetItem, banners map[int]string) error {
+		mergeOpenPorts(a, banners, found)
+		return nil
 	})
 }
 
@@ -270,7 +295,8 @@ func aggregateHints(openPorts []int, hint func(port int) (productHint, osCue str
 }
 
 // serviceIdentityProvenance emits the D-08 source/confidence labels for every
-// service that carries a parsed product or service version. This is the single
+// service that carries a parsed product or service version. A service whose
+// identity names its own source is left out: it is not our parse. This is the single
 // place the port stage labels a Phase-4 product/version value (low confidence,
 // source "port-banner-v1") — written onto the classification evidence map, never
 // a new wire field. It returns an empty map when nothing parsed, which is the
@@ -278,7 +304,7 @@ func aggregateHints(openPorts []int, hint func(port int) (productHint, osCue str
 func serviceIdentityProvenance(services []payload.ServiceItem) map[string]string {
 	out := map[string]string{}
 	for _, s := range services {
-		if s.Product == nil && s.ServiceVersion == nil {
+		if (s.Product == nil && s.ServiceVersion == nil) || s.ServiceIdentitySource != nil {
 			continue
 		}
 		port := strconv.Itoa(s.Port)
@@ -342,26 +368,6 @@ func classifyDialError(err error) probeOutcome {
 		return outcomeTimeout
 	}
 	return outcomeError
-}
-
-// mergeServices appends newly-discovered services to the existing list, skipping
-// any port already present so a probed port is never double-counted.
-func mergeServices(existing, added []payload.ServiceItem) []payload.ServiceItem {
-	if existing == nil {
-		existing = []payload.ServiceItem{}
-	}
-	seen := map[int]bool{}
-	for _, s := range existing {
-		seen[s.Port] = true
-	}
-	for _, s := range added {
-		if seen[s.Port] {
-			continue
-		}
-		seen[s.Port] = true
-		existing = append(existing, s)
-	}
-	return existing
 }
 
 // vendorFor resolves the OUI vendor for an asset MAC, or nil when none.

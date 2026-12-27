@@ -4,6 +4,7 @@
 package netutil
 
 import (
+	"errors"
 	"net"
 	"net/netip"
 	"reflect"
@@ -139,6 +140,36 @@ func TestLocalInterfaceMACsHost(t *testing.T) {
 		}
 		if norm, ok := normalizeMAC(mac); !ok || norm != mac {
 			t.Errorf("value %q for %s is not a canonical MAC (normalizeMAC = %q, %v)", mac, ip, norm, ok)
+		}
+	}
+}
+
+// TestLocalLANNetworksReport proves the single-/24 fallback is told apart from a
+// real enumeration, both when listing fails and when it finds nothing usable.
+func TestLocalLANNetworksReport(t *testing.T) {
+	prevList, prevFallback := listIfaceViews, fallback
+	t.Cleanup(func() { listIfaceViews, fallback = prevList, prevFallback })
+	fallback = func() []string { return []string{"192.168.7.0/24"} }
+
+	eth0 := ifaceView{name: "eth0", flags: net.FlagUp | net.FlagBroadcast, addrs: []*net.IPNet{ifAddr(t, "192.0.2.5/24")}}
+	for _, tc := range []struct {
+		name     string
+		views    []ifaceView
+		err      error
+		want     []string
+		fellBack bool
+	}{
+		{"listed", []ifaceView{eth0}, nil, []string{"192.0.2.0/24"}, false},
+		{"listing failed", nil, errors.New("denied"), []string{"192.168.7.0/24"}, true},
+		{"nothing usable", nil, nil, []string{"192.168.7.0/24"}, true},
+	} {
+		listIfaceViews = func() ([]ifaceView, error) { return tc.views, tc.err }
+		got, fellBack := LocalLANNetworksReport()
+		if !reflect.DeepEqual(got, tc.want) || fellBack != tc.fellBack {
+			t.Errorf("%s: = %v, %t, want %v, %t", tc.name, got, fellBack, tc.want, tc.fellBack)
+		}
+		if plain := LocalLANNetworks(); !reflect.DeepEqual(plain, tc.want) {
+			t.Errorf("%s: LocalLANNetworks = %v, want %v", tc.name, plain, tc.want)
 		}
 	}
 }

@@ -99,6 +99,12 @@ type ScanScope struct {
 	// ScopeOverrideUsed is true only when the override for non-private address
 	// space was given AND a non-private entry needed it.
 	ScopeOverrideUsed bool `json:"scope_override_used"`
+	// AutoDetectFallback is true when the scope was auto-detected and the local
+	// interfaces could not be listed (or none was usable), so the scope is at most
+	// one /24 around the primary address and attached networks may be missing. An
+	// explicit scope never sets it. No schema version has a key for it, hence
+	// json:"-".
+	AutoDetectFallback bool `json:"-"`
 }
 
 // ScanMetadata records the pinned fingerprint-database versions used for a scan

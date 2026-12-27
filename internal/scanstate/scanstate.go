@@ -16,6 +16,8 @@
 package scanstate
 
 import (
+	"maps"
+	"slices"
 	"sync"
 
 	"github.com/59k-ai/cysec-scanner/payload"
@@ -31,9 +33,15 @@ type ScanState struct {
 	// re-dialing. It is internal state only and is NEVER serialized into the
 	// payload (raw banners stay off the wire — size + privacy).
 	serviceBanners map[string]map[int]string
+	// portTargets is OFF-WIRE state keyed by asset external_id: where the port
+	// stage connects for an asset, or why it does not. See SetPortTarget.
+	portTargets map[string]portTarget
 	// obs is the optional live-progress observer (set once before stages run).
 	obs *Observer
 }
+
+// portTarget is one SetPortTarget record.
+type portTarget struct{ dialAddress, skipReason string }
 
 // Observer receives live accumulator activity for opt-in detailed progress
 // (D-05). Every func is optional; a nil Observer or nil func is a no-op. All
@@ -82,8 +90,8 @@ func (s *ScanState) ReportLog(level, msg string) {
 	}
 }
 
-// copyAsset returns a with its slices copied so the result shares no backing
-// array with the accumulator.
+// copyAsset returns a with its slices, addresses and classification copied, so
+// the result shares none of them with the accumulator.
 func copyAsset(a payload.AssetItem) payload.AssetItem {
 	if a.Services != nil {
 		a.Services = append([]payload.ServiceItem{}, a.Services...)
@@ -91,7 +99,24 @@ func copyAsset(a payload.AssetItem) payload.AssetItem {
 	if a.NetworkAliases != nil {
 		a.NetworkAliases = append([]payload.NetworkAliasItem{}, a.NetworkAliases...)
 	}
+	if a.IPAddress != nil {
+		ip := *a.IPAddress
+		a.IPAddress = &ip
+	}
+	a.Classification = CopyClassification(a.Classification)
 	return a
+}
+
+// CopyClassification returns a deep copy of c; nil stays nil, for the
+// classification and for each container in it.
+func CopyClassification(c *payload.ClassificationEvidence) *payload.ClassificationEvidence {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	cp.Evidence = maps.Clone(c.Evidence)
+	cp.SecurityFlags = slices.Clone(c.SecurityFlags)
+	return &cp
 }
 
 // New returns a ScanState seeded with an empty-ish strict-valid payload (the
@@ -101,6 +126,7 @@ func New(payloadType, collectorVersion string) *ScanState {
 	return &ScanState{
 		pl:             payload.NewEmpty(payloadType, collectorVersion),
 		serviceBanners: map[string]map[int]string{},
+		portTargets:    map[string]portTarget{},
 	}
 }
 
@@ -118,6 +144,55 @@ func (s *ScanState) AddAsset(a payload.AssetItem) {
 	if obs != nil && obs.OnAsset != nil {
 		obs.OnAsset(cp)
 	}
+}
+
+// AddAssetIfNew is AddAsset for an asset that may already be recorded: it
+// reports false, and changes nothing, when an asset has the same ExternalID. The
+// check and the append are one step under the lock. The asset is copied.
+func (s *ScanState) AddAssetIfNew(a payload.AssetItem) bool {
+	a = copyAsset(a)
+	s.mu.Lock()
+	for i := range s.pl.Assets {
+		if s.pl.Assets[i].ExternalID == a.ExternalID {
+			s.mu.Unlock()
+			return false
+		}
+	}
+	s.pl.Assets = append(s.pl.Assets, a)
+	obs := s.obs
+	cp := copyAsset(a)
+	s.mu.Unlock()
+	if obs != nil && obs.OnAsset != nil {
+		obs.OnAsset(cp)
+	}
+	return true
+}
+
+// SetPortTarget tells the port stage how to treat one asset: a non-empty
+// skipReason means it is not scanned and says why (a port_scan_reason value);
+// otherwise a non-empty dialAddress is connected to instead of the asset's
+// IPAddress. The last call wins; two empty strings restore the default.
+//
+// Only a stage of this engine that saw the host on the link itself may set a
+// dial address outside the approved prefixes, for example a zoned link-local
+// address. It is deliberately not reachable from the public ScanContext, so a
+// consumer cannot widen its scope with it. As a second barrier the port stage
+// refuses a public address outside the scope whoever set it. It cannot tell an
+// excluded private address from any other one outside the prefixes, so the
+// setting stage must leave excluded hosts out itself.
+func (s *ScanState) SetPortTarget(externalID, dialAddress, skipReason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.portTargets[externalID] = portTarget{dialAddress, skipReason}
+}
+
+// PortTarget returns what SetPortTarget recorded for an asset, or two empty
+// strings.
+func (s *ScanState) PortTarget(externalID string) (dialAddress, skipReason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t := s.portTargets[externalID]
+	return t.dialAddress, t.skipReason
 }
 
 // AddSoftwareInventory appends one installed-software row to the accumulated
@@ -195,23 +270,46 @@ func (s *ScanState) Assets() []payload.AssetItem {
 // not call back into ScanState (which would deadlock). When an observer is set,
 // OnAsset receives a copy of the updated asset after the lock is released.
 func (s *ScanState) UpdateAsset(externalID string, fn func(*payload.AssetItem)) {
-	obs, cp, found := func() (*Observer, payload.AssetItem, bool) {
+	_, _ = s.UpdateAssetBanners(externalID, func(a *payload.AssetItem, _ map[int]string) error {
+		fn(a)
+		return nil
+	})
+}
+
+// UpdateAssetBanners is UpdateAsset for a stage that must change an asset and
+// its service banners in one step: fn also gets the asset's stored banner map
+// (never nil) and may write to it. found reports whether the asset exists. When
+// fn returns an error it must have changed nothing; the error is passed on and
+// the observer is not notified.
+func (s *ScanState) UpdateAssetBanners(externalID string, fn func(a *payload.AssetItem, banners map[int]string) error) (found bool, err error) {
+	obs, cp, found, err := func() (*Observer, payload.AssetItem, bool, error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		for i := range s.pl.Assets {
-			if s.pl.Assets[i].ExternalID == externalID {
-				fn(&s.pl.Assets[i])
-				if s.obs != nil && s.obs.OnAsset != nil {
-					return s.obs, copyAsset(s.pl.Assets[i]), true
-				}
-				return nil, payload.AssetItem{}, true
+			if s.pl.Assets[i].ExternalID != externalID {
+				continue
 			}
+			banners := s.serviceBanners[externalID]
+			if banners == nil {
+				banners = map[int]string{}
+			}
+			if err := fn(&s.pl.Assets[i], banners); err != nil {
+				return nil, payload.AssetItem{}, true, err
+			}
+			if len(banners) > 0 {
+				s.serviceBanners[externalID] = banners
+			}
+			if s.obs != nil && s.obs.OnAsset != nil {
+				return s.obs, copyAsset(s.pl.Assets[i]), true, nil
+			}
+			return nil, payload.AssetItem{}, true, nil
 		}
-		return nil, payload.AssetItem{}, false
+		return nil, payload.AssetItem{}, false, nil
 	}()
-	if found && obs != nil {
+	if obs != nil {
 		obs.OnAsset(cp)
 	}
+	return found, err
 }
 
 // SetServiceBanners records, under lock, the text banners the port stage captured

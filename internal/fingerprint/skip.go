@@ -3,7 +3,11 @@
 
 package fingerprint
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/59k-ai/cysec-scanner/payload"
+)
 
 // Fragile-device skip gate (FPRINT-05, D-10). Some gear — printers, IoT/embedded
 // devices, and network infrastructure — misbehaves or falls over under intrusive
@@ -81,4 +85,16 @@ func matchesVendor(vendor string, list []string) bool {
 		}
 	}
 	return false
+}
+
+// IsFragile reports whether a is gear that intrusive probing must leave alone,
+// by the same gate the engine uses, without the operator override. An asset the
+// port classifier has not seen yet carries no OUI evidence, so its MAC vendor
+// is read instead.
+func IsFragile(a payload.AssetItem) bool {
+	vendor := ouiVendorFor(&a)
+	if vendor == "" && a.MACVendor != nil {
+		vendor = strings.ToLower(*a.MACVendor)
+	}
+	return shouldSkipIntrusiveProbe(a.AssetType, vendor, false)
 }

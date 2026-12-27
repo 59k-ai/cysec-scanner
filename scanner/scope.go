@@ -7,17 +7,27 @@ import (
 	"errors"
 
 	"github.com/59k-ai/cysec-scanner/internal/discovery"
+	"github.com/59k-ai/cysec-scanner/internal/fingerprint"
 	"github.com/59k-ai/cysec-scanner/internal/netutil"
+	"github.com/59k-ai/cysec-scanner/internal/portscan"
 	"github.com/59k-ai/cysec-scanner/internal/scope"
 )
 
-// localNetworks resolves the auto-detected scope; a package var so tests can
-// substitute a fixed answer without touching host interfaces.
-var localNetworks = netutil.LocalLANNetworks
+// localNetworks resolves the auto-detected scope and reports whether it is only
+// the single-/24 fallback; a package var so tests can substitute a fixed answer
+// without touching host interfaces.
+var localNetworks = netutil.LocalLANNetworksReport
 
 // discoveryRun is the discovery stage body; a package var so tests can observe
 // the scope it is handed. It never re-resolves the scope (discovery.RunScope).
 var discoveryRun = discovery.RunScope
+
+// portRun and fingerprintRun are the other two built-in stage bodies; package
+// vars so tests can observe whether, and with what, they run.
+var (
+	portRun        = portscan.Run
+	fingerprintRun = fingerprint.Run
+)
 
 // ErrScopeNotPrivate is matched (via errors.Is) by every refusal of the scan
 // scope guard.
@@ -46,6 +56,10 @@ type ScopeDecision struct {
 	OverrideUsed bool
 	// AutoDetected is true when the scope came from the local interfaces.
 	AutoDetected bool
+	// AutoDetectFallback is true when the scope was auto-detected but the local
+	// interfaces could not be listed (or none was usable), so Authorised is at
+	// most one /24 around the primary address. An explicit scope never sets it.
+	AutoDetectFallback bool
 }
 
 // CheckScope is the scan scope guard (external security review, finding F4).
@@ -61,9 +75,9 @@ type ScopeDecision struct {
 // re-checks, so a caller cannot skip it.
 func CheckScope(cidrs []string, allowPublic bool) (ScopeDecision, error) {
 	tokens := cidrs
-	auto := false
+	auto, fellBack := false, false
 	if len(tokens) == 0 {
-		tokens = localNetworks()
+		tokens, fellBack = localNetworks()
 		auto = true
 	}
 	d, err := scope.Check(tokens, allowPublic)
@@ -75,9 +89,10 @@ func CheckScope(cidrs []string, allowPublic bool) (ScopeDecision, error) {
 		return ScopeDecision{}, err
 	}
 	return ScopeDecision{
-		Authorised:   d.Authorised,
-		Public:       d.Public,
-		OverrideUsed: d.OverrideUsed,
-		AutoDetected: auto,
+		Authorised:         d.Authorised,
+		Public:             d.Public,
+		OverrideUsed:       d.OverrideUsed,
+		AutoDetected:       auto,
+		AutoDetectFallback: fellBack,
 	}, nil
 }

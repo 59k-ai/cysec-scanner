@@ -64,15 +64,31 @@ type LANNetwork struct {
 // "192.168.1.0/24") of each remaining address. On enumeration failure or an
 // empty result it returns a best-effort single-/24 fallback.
 func LocalLANNetworks() []string {
-	views, err := hostIfaceViews()
+	cidrs, _ := LocalLANNetworksReport()
+	return cidrs
+}
+
+// listIfaceViews and fallback are package vars so tests can fail the interface
+// listing without touching the host.
+var (
+	listIfaceViews = hostIfaceViews
+	fallback       = fallbackNetworks
+)
+
+// LocalLANNetworksReport is LocalLANNetworks that also says whether the result
+// is the fallback: fellBack is true when the interfaces could not be listed or
+// none carries a usable IPv4 network. The fallback is at most one /24, so a
+// caller must not present it as everything this host is attached to.
+func LocalLANNetworksReport() (cidrs []string, fellBack bool) {
+	views, err := listIfaceViews()
 	if err != nil {
-		return fallbackNetworks()
+		return fallback(), true
 	}
 	out := localLANNetworksFrom(views)
 	if len(out) == 0 {
-		return fallbackNetworks()
+		return fallback(), true
 	}
-	return out
+	return out, false
 }
 
 // LocalLANInterfaces is LocalLANNetworks with the interface name kept per

@@ -5,6 +5,7 @@ package scanstate
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -158,5 +159,60 @@ func TestSetScanStatus(t *testing.T) {
 	got := s.Payload().ScanStatus
 	if got == nil || *got != payload.ScanStatusCancelled {
 		t.Fatalf("ScanStatus = %v, want %q", got, payload.ScanStatusCancelled)
+	}
+}
+
+// TestPortTarget proves the last SetPortTarget wins, that an unknown asset has
+// none, and that the target never reaches the wire.
+func TestPortTarget(t *testing.T) {
+	st := New("full", "engine/test")
+	if dial, skip := st.PortTarget("a"); dial != "" || skip != "" {
+		t.Errorf("unset target = %q, %q", dial, skip)
+	}
+	st.AddAsset(payload.AssetItem{ExternalID: "a"})
+	st.SetPortTarget("a", "", "not_due")
+	st.SetPortTarget("a", "fe80::1%eth0", "")
+	if dial, skip := st.PortTarget("a"); dial != "fe80::1%eth0" || skip != "" {
+		t.Errorf("target = %q, %q, want the last one set", dial, skip)
+	}
+	raw, err := json.Marshal(st.Payload())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "fe80") {
+		t.Errorf("port target on the wire: %s", raw)
+	}
+}
+
+// TestUpdateAssetBannersError proves a refused update stores no banner and does
+// not reach the observer.
+func TestUpdateAssetBannersError(t *testing.T) {
+	st := New("full", "engine/test")
+	st.AddAsset(payload.AssetItem{ExternalID: "a"})
+	notified := 0
+	st.SetObserver(&Observer{OnAsset: func(payload.AssetItem) { notified++ }})
+	refused := errors.New("refused")
+	set := func(ret error) func(*payload.AssetItem, map[int]string) error {
+		return func(_ *payload.AssetItem, banners map[int]string) error {
+			if ret == nil {
+				banners[22] = "b"
+			}
+			return ret
+		}
+	}
+	if found, err := st.UpdateAssetBanners("a", set(refused)); !found || !errors.Is(err, refused) || notified != 0 {
+		t.Errorf("refused update = %t, %v, %d notifications", found, err, notified)
+	}
+	if found, err := st.UpdateAssetBanners("missing", set(nil)); found || err != nil {
+		t.Errorf("missing asset = %t, %v", found, err)
+	}
+	if found, err := st.UpdateAssetBanners("a", set(nil)); !found || err != nil || notified != 1 {
+		t.Errorf("update = %t, %v, %d notifications", found, err, notified)
+	}
+	if got := st.ServiceBanners("a")[22]; got != "b" {
+		t.Errorf("banner = %q, want b", got)
+	}
+	if len(st.ServiceBanners("missing")) != 0 {
+		t.Error("banner stored for a missing asset")
 	}
 }
