@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"net/netip"
@@ -47,8 +48,10 @@ type Coverage struct {
 	Reason         string
 	RandomisedMACs int
 	// Neighbours with an unconfirmed entry that were not asked by unicast and not
-	// found otherwise: because of an exclusion, or of maxUnicastEchoes.
-	UnaskedExcluded, UnaskedLimit int
+	// found otherwise: because of an exclusion, of maxUnicastEchoes, or of the end
+	// of the session, when they were still in the queue. A device counts once, for
+	// the first of these that applies.
+	UnaskedExcluded, UnaskedLimit, UnaskedQueued int
 }
 
 // TableFull returns c for an interface with devices or addresses that Merge had
@@ -453,7 +456,8 @@ func (s *Session) coverage() []Coverage {
 			c.Level, c.Reason = levelUnavailable, p.reason
 		case s.sys.reduced:
 			c.Level, c.Reason = s.reducedCoverage(p)
-			c.UnaskedExcluded, c.UnaskedLimit = s.countUnasked(p.name)
+			n := s.countUnasked(p.name)
+			c.UnaskedExcluded, c.UnaskedLimit, c.UnaskedQueued = n[unaskedExcluded], n[unaskedLimit], n[unaskedQueued]
 		case p.failed.Load() || p.echoFailed || s.noNeighbours.Load() || s.noHost:
 			c.Reason = reasonSocket
 		case p.noCarrier:
@@ -590,9 +594,18 @@ func (s *Session) settle() {
 
 // unasked is why a neighbour was not asked by unicast.
 type unasked struct {
-	mac   string
-	limit bool // maxUnicastEchoes, otherwise an exclusion
+	mac    string
+	reason unaskedReason
 }
+
+type unaskedReason int
+
+// For a device with several addresses the highest one counts.
+const (
+	unaskedQueued   unaskedReason = iota + 1 // the session ended first
+	unaskedLimit                             // maxUnicastEchoes
+	unaskedExcluded                          // it is or may be excluded
+)
 
 // unconfirmed returns the neighbours to ask by unicast: those with an entry that
 // proves nothing and that did not answer the echo request to ff02::1, once each
@@ -626,6 +639,8 @@ func (s *Session) unconfirmed(host hostView, list []neighbour) []arpTarget {
 			nobody = true
 		}
 	}
+	// The queue is made anew, without the entries that are gone.
+	maps.DeleteFunc(s.unasked, func(_ arpTarget, u unasked) bool { return u.reason == unaskedQueued })
 	var out []arpTarget
 	for _, i := range host.links {
 		p, l := s.sender(host, i.Name)
@@ -647,11 +662,12 @@ func (s *Session) unconfirmed(host hostView, list []neighbour) []arpTarget {
 			case n.iface != p.index || !linkLocal6(n.addr) || host.macs[n.mac] || host.addrs[n.addr]:
 			case done || present(p, n):
 			case nobody || addrs[n.addr] || noIPv4 && !hasIPv4[n.mac]:
-				s.unasked[target] = unasked{mac: n.mac}
+				s.unasked[target] = unasked{n.mac, unaskedExcluded}
 			case len(s.unicast)+len(out) >= maxUnicastEchoes:
-				s.unasked[target] = unasked{mac: n.mac, limit: true}
+				s.unasked[target] = unasked{n.mac, unaskedLimit}
 			default:
 				s.targetMAC[target] = n.mac
+				s.unasked[target] = unasked{n.mac, unaskedQueued} // until it is sent
 				out = append(out, target)
 			}
 		}
@@ -673,7 +689,7 @@ func (s *Session) askNeighbour(target arpTarget) bool {
 	// By MAC too: an unconfirmed address is not in the table.
 	mac := s.targetMAC[target]
 	if macs, _ := s.table.excludedDevices(s.exclude); macs[mac] || s.table.heldByExcluded(target.addr, s.exclude) {
-		s.unasked[target] = unasked{mac: mac}
+		s.unasked[target] = unasked{mac, unaskedExcluded}
 		return false
 	}
 	s.unicast[target] = true
@@ -684,22 +700,20 @@ func (s *Session) askNeighbour(target arpTarget) bool {
 	return true
 }
 
-// countUnasked returns how many devices on iface were not asked and not found
-// otherwise.
-func (s *Session) countUnasked(iface string) (excluded, limit int) {
-	seen := map[string]bool{}
+// countUnasked counts the devices on iface that were not asked and not found
+// otherwise, by reason.
+func (s *Session) countUnasked(iface string) map[unaskedReason]int {
+	why := map[string]unaskedReason{} // by MAC
 	for target, u := range s.unasked {
-		if target.iface != iface || seen[u.mac] || s.table.has(u.mac, target.addr) {
-			continue
-		}
-		seen[u.mac] = true
-		if u.limit {
-			limit++
-		} else {
-			excluded++
+		if target.iface == iface && !s.table.has(u.mac, target.addr) {
+			why[u.mac] = max(why[u.mac], u.reason)
 		}
 	}
-	return excluded, limit
+	n := map[unaskedReason]int{}
+	for _, reason := range why {
+		n[reason]++
+	}
+	return n
 }
 
 // unreachable reports an error that is about one destination and not about the

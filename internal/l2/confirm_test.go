@@ -441,3 +441,61 @@ func TestEchoFailures(t *testing.T) {
 		})
 	}
 }
+
+// Those still in the queue when the session ends were not asked either.
+func TestQueuedAtTheEndAreCounted(t *testing.T) {
+	const listen = refreshEvery + 3500*time.Millisecond // 4 requests at one per second
+	for name, c := range map[string]struct {
+		cancel bool
+		gone   bool // the entries leave the table while they wait
+		n      int
+		want   Coverage
+	}{
+		"stopped":         {n: 20, want: Coverage{UnaskedQueued: 16}},
+		"cancelled":       {n: 20, cancel: true, want: Coverage{UnaskedQueued: 16}},
+		"no longer there": {n: 20, gone: true},
+		"with the limit":  {n: maxUnicastEchoes + 10, want: Coverage{UnaskedLimit: 10, UnaskedQueued: maxUnicastEchoes - 4}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFakeSystem(eth0())
+				f.setNeighbours(manyStale(f.host.links[0], c.n)...)
+				sys, echoes := reducedSystem(f, nil)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				s := start(ctx, Options{Listen: listen, ARPPerSecond: 1}, NewTable(), sys)
+				s.WaitWindow(t.Context())
+				if n := len(echoes["eth0"].unicasts()); n != 4 {
+					t.Fatalf("asked %d, want 4", n)
+				}
+				if c.gone {
+					f.setNeighbours()
+					time.Sleep(refreshEvery)
+				}
+				if c.cancel {
+					cancel()
+				}
+				c.want.Interface, c.want.Level, c.want.Reason = "eth0", "partial", "platform_limited"
+				wantCoverage(t, s.Stop(), c.want)
+			})
+		})
+	}
+}
+
+// A device with addresses left out for different reasons counts once.
+func TestUnaskedDeviceCountsOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFakeSystem(eth0())
+		list := manyStale(f.host.links[0], maxUnicastEchoes+10)
+		for i := range list {
+			list[i].mac = hostMAC
+		}
+		f.setNeighbours(list...)
+		sys, _ := reducedSystem(f, nil)
+		s := start(t.Context(), Options{Listen: refreshEvery + 500*time.Millisecond, ARPPerSecond: 1}, NewTable(), sys)
+		s.WaitWindow(t.Context())
+		want := partial("eth0", "platform_limited")
+		want.UnaskedLimit = 1
+		wantCoverage(t, s.Stop(), want)
+	})
+}

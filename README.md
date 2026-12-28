@@ -121,8 +121,8 @@ limit 1. It is listed only if it answers or the system confirms the entry; for a
 entry that the system is still checking, the end of the run waits up to 8 seconds.
 An excluded device is not asked, and neither is one that may be excluded: with an
 excluded IPv4 address, a device whose IPv4 address is unknown; with an excluded
-IPv6 range that is not link-local, every device. Such devices, and those beyond
-the 256, can be missing from the results. The event log has one line with their
+IPv6 range that is not link-local, every device. Such devices, those beyond
+the 256 and those still waiting for their request when the run ends can be missing from the results. The event log has one line with their
 number (`--events=detailed`), but the coverage does not show them. The coverage is reported as `partial` /
 `platform_limited`, or as `partial` / `socket_error` if the ICMPv6 socket was
 refused or failed, or the interfaces or the table could not be read at some point. On Windows that socket is a raw one, which some versions may
