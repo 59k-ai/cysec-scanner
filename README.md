@@ -86,13 +86,26 @@ sudo cysec-scanner --cidr 192.168.1.0/24 --l2 --payload-out scan.json
   on each interface, unless something is excluded.
 - A host in another IPv4 range is recorded but never port-scanned, because its
   address may lead to another machine through the router. IPv6 hosts on the link
-  are port-scanned, but one seen only with a public address is just recorded. The evidence has `port_scan_reason` where a port scan is
-  missing, and `l2_only` where the host was never swept or port-scanned.
+  are port-scanned, but one seen only with a public address is just recorded. The
+  evidence has `port_scan_reason` where a port scan is missing, and `l2_only`
+  where the host was never swept or port-scanned.
 - `--exclude-mac` keeps a device out of the port scan and out of the results. It
   does not narrow the sweep; to keep an address from being swept, leave it out of
   `--cidr`. A device whose MAC becomes known only after the port scan was already
   scanned, and its events were already sent; its record is removed from the
+  results. For a device with several ports, exclude every port MAC and address.
+- Leaving an address out of `--cidr` is not an exclusion: a device heard over IPv6
+  is still listed and port-scanned. Library consumers can exclude addresses
+  (`L2Config.ExcludePrefixes`). With an excluded IPv4 address, a device heard
+  without any IPv4 address is still listed, but not port-scanned
+  (`port_scan_reason` is `foreign_range`): it may be the excluded one, and its
+  IPv6 traffic does not show that. Excluding its MAC also removes it from the
   results.
+- One run adds at most 4,096 assets and 16,384 further addresses from L2
+  discovery, so that a device that invents others cannot make the result too large
+  to send. Devices with an address in the scope or that answered a probe come
+  first, then those seen first. Hosts found by the sweep are never dropped. If
+  something was left out, the coverage says `partial` / `table_full`.
 - The coverage of each interface is logged to stderr. Library consumers find it
   in `payload.Payload.ScanScope.L2`.
 

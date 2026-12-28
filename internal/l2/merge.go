@@ -46,6 +46,13 @@ const (
 	confidenceLow    = 0.1
 )
 
+// What the merges of one run may add. Anyone on the segment can invent devices and
+// addresses without end, and a result too large to send is lost as a whole.
+const (
+	maxNewAssets  = 4096
+	maxNewAliases = 16384
+)
+
 // MergeInput is what Merge knows besides the table.
 type MergeInput struct {
 	Scope           []netip.Prefix      // guard-approved
@@ -53,7 +60,9 @@ type MergeInput struct {
 	OwnMACs         map[string]bool     // this machine's own interfaces
 	ExcludeMACs     map[string]bool
 	ExcludePrefixes []netip.Prefix
-	Late            bool // final merge, after the port stage: a new asset it would have scanned gets the reason seen_late
+	// NewAssets and NewAliases count what earlier merges of the run have added.
+	NewAssets, NewAliases int
+	Late                  bool // final merge, after the port stage: a new asset it would have scanned gets the reason seen_late
 }
 
 // Change is one new asset, or an addition to an existing one.
@@ -102,9 +111,20 @@ type Change struct {
 //     table had no room for hides its MAC while there are excluded prefixes, and
 //     so does a chassis it had no room for while there are excluded MACs.
 //
+// There is a limit to the new assets and to the aliases of a run; full lists the
+// interfaces on which something was left out for it, sorted. An asset of the input
+// is never left out. Of the new ones the first of each device comes before the
+// second of any. Then come devices with an address in the scope and those that
+// answered a probe, then those seen first. Aliases are handed out in rounds, one
+// for each asset.
+//
 // The cost grows with the size of the table, whatever the frames say: no step may
 // loop over all MACs for each MAC.
-func Merge(t *Table, in MergeInput) []Change {
+func Merge(t *Table, in MergeInput) (changes []Change, full []string) {
+	return merge(t, in, max(0, maxNewAssets-in.NewAssets), max(0, maxNewAliases-in.NewAliases))
+}
+
+func merge(t *Table, in MergeInput, maxAssets, maxAliases int) (changes []Change, full []string) {
 	m := newMerger(t.snapshot(), in)
 	keys := slices.Sorted(maps.Keys(m.devices))
 	for _, key := range keys {
@@ -116,7 +136,7 @@ func Merge(t *Table, in MergeInput) []Change {
 	for _, key := range keys {
 		m.device(key, m.devices[key])
 	}
-	return m.changes()
+	return m.changes(maxAssets, maxAliases)
 }
 
 type merger struct {
@@ -154,6 +174,7 @@ type draft struct {
 	key     string       // the MAC of the device; the others in macs are its ports
 	macs    []string     // the MACs it was seen by
 	names   []seenName
+	nth     int // how many new assets of the same device come before it
 }
 
 func newMerger(macs map[string]*entry, in MergeInput) *merger {
@@ -419,6 +440,7 @@ func (m *merger) settle(key string) {
 	}
 	macless := m.macless[key]
 
+	nth := 0
 	alone := len(withMAC)+len(macless) == 0 && len(free) < 2 // at most one asset has this MAC
 	for _, a := range free {
 		d := &draft{id: "mac:" + key, mac: key, ip: a, key: key, macs: []string{key}}
@@ -431,6 +453,8 @@ func (m *merger) settle(key string) {
 		m.usedIDs[d.id] = true
 		m.placed[a] = true
 		d.names = e.usableNames(alone)
+		d.nth = nth
+		nth++
 		m.created = append(m.created, d)
 		if m.own[key] == nil {
 			m.own[key] = d
@@ -537,19 +561,82 @@ func (e *entry) usableNames(alone bool) []seenName {
 	return out
 }
 
-func (m *merger) changes() []Change {
-	var out []Change
-	for i, d := range m.updates {
-		if c, news := m.addition(m.in.Assets[i], m.held[i], d); news {
-			out = append(out, c)
+func (m *merger) changes(maxAssets, maxAliases int) (out []Change, full []string) {
+	lost := map[string]bool{} // by interface
+	lose := func(d *draft) {
+		for _, mac := range d.macs {
+			for _, iface := range m.macs[mac].ifaces {
+				lost[iface] = true
+			}
 		}
 	}
-	for _, d := range m.created {
-		out = append(out, m.asset(d))
+	created := m.byLikelihood()
+	keep := min(len(created), maxAssets)
+	for _, d := range created[keep:] {
+		lose(d)
 	}
+
+	var drafts []*draft // of the changes in out
+	for _, i := range slices.Sorted(maps.Keys(m.updates)) {
+		if c, news := m.addition(m.in.Assets[i], m.held[i], m.updates[i]); news {
+			out, drafts = append(out, c), append(drafts, m.updates[i])
+		}
+	}
+	for _, d := range created[:keep] {
+		out, drafts = append(out, m.asset(d)), append(drafts, d)
+	}
+	for i, n := range share(out, maxAliases) {
+		if aliases := out[i].Asset.NetworkAliases; n < len(aliases) {
+			out[i].Asset.NetworkAliases = aliases[:n:n]
+			lose(drafts[i])
+		}
+	}
+	out = slices.DeleteFunc(out, func(c Change) bool { // nothing is left of it
+		return c.Existing != "" && len(c.Asset.NetworkAliases) == 0 && c.Asset.Classification == nil
+	})
 	id := func(c Change) string { return cmp.Or(c.Existing, c.Asset.ExternalID) }
 	slices.SortFunc(out, func(a, b Change) int { return cmp.Compare(id(a), id(b)) })
-	return out
+	return out, slices.Sorted(maps.Keys(lost))
+}
+
+// byLikelihood returns the new assets in the order in which they get a place.
+func (m *merger) byLikelihood() []*draft {
+	type rank struct{ nth, unproven, order int }
+	ranks := make(map[*draft]rank, len(m.created))
+	for _, d := range m.created {
+		r := rank{nth: d.nth, unproven: 1, order: maxMACs}
+		if d.ip.IsValid() {
+			r.unproven = 0
+		}
+		for _, mac := range d.macs {
+			e := m.macs[mac]
+			r.order = min(r.order, e.order)
+			if e.answered {
+				r.unproven = 0
+			}
+		}
+		ranks[d] = r
+	}
+	return slices.SortedFunc(slices.Values(m.created), func(a, b *draft) int {
+		x, y := ranks[a], ranks[b]
+		return cmp.Or(cmp.Compare(x.nth, y.nth), cmp.Compare(x.unproven, y.unproven), cmp.Compare(x.order, y.order), cmp.Compare(a.id, b.id))
+	})
+}
+
+// share says how many aliases each change keeps if there is room for limit.
+func share(cs []Change, limit int) []int {
+	keep := make([]int, len(cs))
+	for more := true; more && limit > 0; {
+		more = false
+		for i, c := range cs {
+			if keep[i] < len(c.Asset.NetworkAliases) && limit > 0 {
+				keep[i]++
+				limit--
+				more = true
+			}
+		}
+	}
+	return keep
 }
 
 // addition is the change to an existing asset, and whether it says anything new.
@@ -635,8 +722,15 @@ func (m *merger) asset(d *draft) Change {
 // device alone has it there, or the ports of another would be reported. An address
 // seen only in tagged frames is in a VLAN this machine is not in. That of a merged
 // port is used only if the MAC of the device has none.
+//
+// With an excluded IPv4 address there is no answer at all: d has no IPv4 address
+// here, so it may be the excluded host, and nothing in its IPv6 frames would show
+// that.
 func (m *merger) dial(d *draft) (addr, skipReason string) {
 	reason := payload.PortScanReasonForeignRange
+	if slices.ContainsFunc(m.in.ExcludePrefixes, func(p netip.Prefix) bool { return p.Addr().Unmap().Is4() }) {
+		return "", reason
+	}
 	routed := ""
 	here := map[netip.Addr][]string{} // the interfaces it was seen on untagged
 	macs := d.macs

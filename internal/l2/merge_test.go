@@ -575,7 +575,7 @@ func TestMerge(t *testing.T) {
 			slices.Reverse(reversed)
 			for _, ss := range [][]Sighting{tc.ss, reversed} {
 				tab := tableOf(ss...)
-				changes := Merge(tab, tc.in)
+				changes := mergeAll(tab, tc.in)
 				var got []string
 				for _, c := range changes {
 					got = append(got, show(c))
@@ -583,7 +583,7 @@ func TestMerge(t *testing.T) {
 				if !slices.Equal(got, tc.want) {
 					t.Errorf("got\n  %s\nwant\n  %s", strings.Join(got, "\n  "), strings.Join(tc.want, "\n  "))
 				}
-				if !reflect.DeepEqual(changes, Merge(tab, tc.in)) {
+				if !reflect.DeepEqual(changes, mergeAll(tab, tc.in)) {
 					t.Error("a second merge of the same input differs")
 				}
 			}
@@ -595,7 +595,7 @@ func TestMerge(t *testing.T) {
 }
 
 func TestMergeVendorAndEmptyLists(t *testing.T) {
-	c := Merge(tableOf(seen(hostMAC, "stp", "")), MergeInput{})
+	c := mergeAll(tableOf(seen(hostMAC, "stp", "")), MergeInput{})
 	if len(c) != 1 {
 		t.Fatalf("changes = %d, want 1", len(c))
 	}
@@ -688,15 +688,15 @@ func TestMergeAgain(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			tab := tableOf(tc.first...)
 			in := MergeInput{Scope: prefixes("192.168.10.0/24"), Assets: tc.assets}
-			in.Assets = apply(in.Assets, Merge(tab, in))
+			in.Assets = apply(in.Assets, mergeAll(tab, in))
 			in.Late = true
-			if c := Merge(tab, in); len(c) != 0 {
+			if c := mergeAll(tab, in); len(c) != 0 {
 				t.Errorf("late merge without news: %s", showAll(c))
 			}
 			for _, s := range tc.late {
 				tab.Add(s)
 			}
-			if got := showAll(Merge(tab, in)); got != strings.Join(tc.want, "\n  ") {
+			if got := showAll(mergeAll(tab, in)); got != strings.Join(tc.want, "\n  ") {
 				t.Errorf("late merge\n  %s\nwant\n  %s", got, strings.Join(tc.want, "\n  "))
 			}
 		})
@@ -706,7 +706,7 @@ func TestMergeAgain(t *testing.T) {
 func TestSelfReportedMACIsNoMatch(t *testing.T) {
 	a := known("ip:"+inScope, inScope, hostMAC)
 	a.Classification = &payload.ClassificationEvidence{Evidence: map[string]string{"mac_source": "netbios_self_reported"}}
-	c := Merge(tableOf(seen(hostMAC, "arp", foreign)), MergeInput{Scope: prefixes("192.168.10.0/24"), Assets: []payload.AssetItem{a}})
+	c := mergeAll(tableOf(seen(hostMAC, "arp", foreign)), MergeInput{Scope: prefixes("192.168.10.0/24"), Assets: []payload.AssetItem{a}})
 	if len(c) != 1 || c[0].Existing != "" || c[0].Asset.ExternalID != "mac:"+hostMAC {
 		t.Errorf("a MAC the host only reported about itself matched: %v", c)
 	}
@@ -776,7 +776,7 @@ func TestTableBounds(t *testing.T) {
 			t.Error("the drop is not reported on the interface it happened on")
 		}
 		tab.Add(seen(nthMAC(0), "arp", foreign)) // a known MAC still learns
-		if got := Merge(tab, MergeInput{}); len(got) != maxMACs || *got[0].Asset.IPAddress != foreign {
+		if got := mergeAll(tab, MergeInput{}); len(got) != maxMACs || *got[0].Asset.IPAddress != foreign {
 			t.Errorf("devices = %d, want %d, the first with %s", len(got), maxMACs, foreign)
 		}
 	})
@@ -794,12 +794,12 @@ func TestTableBounds(t *testing.T) {
 		if !tab.Dropped("eth0") {
 			t.Error("drop not reported")
 		}
-		c := Merge(tab, MergeInput{})
+		c := mergeAll(tab, MergeInput{})
 		if len(c) != 1 || len(c[0].Asset.NetworkAliases) != maxAddrsPerMAC-1 {
 			t.Fatalf("changes = %d", len(c))
 		}
 		// A dropped address may be the excluded one, so the device is left alone.
-		if c := Merge(tab, MergeInput{ExcludePrefixes: prefixes("192.0.2.0/24")}); len(c) != 0 {
+		if c := mergeAll(tab, MergeInput{ExcludePrefixes: prefixes("192.0.2.0/24")}); len(c) != 0 {
 			t.Error("a device with forgotten addresses passed the exclusion list")
 		}
 	})
@@ -837,7 +837,7 @@ func TestTableBounds(t *testing.T) {
 		}
 		// The forgotten one could be any address, so an answered probe proves nothing.
 		tab.Add(seen(hostMAC, "arp", nthAddr(maxProbedPerMAC+1), probed))
-		if c := Merge(tab, MergeInput{}); len(c) != 1 || c[0].Asset.IPAddress != nil {
+		if c := mergeAll(tab, MergeInput{}); len(c) != 1 || c[0].Asset.IPAddress != nil {
 			t.Error("an address was taken although unconfirmed ones were forgotten")
 		}
 	})
@@ -845,8 +845,8 @@ func TestTableBounds(t *testing.T) {
 		t.Parallel()
 		tab := NewTable()
 		n := 0
-		for m := 0; n < maxItems; m++ {
-			for i := 0; i < 32 && n < maxItems; i++ {
+		for m := 0; tab.items < maxItems; m++ {
+			for i := 0; i < 32 && tab.items < maxItems; i++ {
 				tab.Add(seen(nthMAC(m), "arp", nthAddr(n+1)))
 				n++
 			}
@@ -854,8 +854,14 @@ func TestTableBounds(t *testing.T) {
 		if tab.Dropped("eth0") {
 			t.Fatal("dropped at the limit")
 		}
+		// A new device still gets its first address of each family.
 		tab.Add(seen(hostMAC, "arp", foreign))
-		if !tab.Dropped("eth0") {
+		tab.Add(seen(hostMAC, "ndp", "fd00::1"))
+		if tab.Dropped("eth0") || len(tab.macs[hostMAC].addrs) != 2 {
+			t.Errorf("a new device has %d addresses, want 2", len(tab.macs[hostMAC].addrs))
+		}
+		tab.Add(seen(hostMAC, "arp", nthAddr(1)))
+		if !tab.Dropped("eth0") || len(tab.macs[hostMAC].addrs) != 2 {
 			t.Error("drop not reported")
 		}
 	})
@@ -928,9 +934,9 @@ func mergeInvariants(t *testing.T, r *rand.Rand, rounds int) {
 				}
 			}
 		}
-		want := Merge(tableOf(ss...), in)
+		want := mergeAll(tableOf(ss...), in)
 		r.Shuffle(len(ss), func(i, j int) { ss[i], ss[j] = ss[j], ss[i] })
-		if got := Merge(tableOf(ss...), in); !reflect.DeepEqual(got, want) {
+		if got := mergeAll(tableOf(ss...), in); !reflect.DeepEqual(got, want) {
 			t.Fatalf("round %d: the order of the sightings changes the result", round)
 		}
 		ids, primary := map[string]bool{}, map[string]bool{}
@@ -968,7 +974,7 @@ func mergeInvariants(t *testing.T, r *rand.Rand, rounds int) {
 
 		in.Assets, in.Late = apply(in.Assets, want), true
 		tab := tableOf(ss...)
-		if c := Merge(tab, in); len(c) != 0 {
+		if c := mergeAll(tab, in); len(c) != 0 {
 			t.Fatalf("round %d: a late merge without news says\n  %s\nafter\n  %s\nfrom %+v", round, showAll(c), showAll(want), ss)
 		}
 		for mac, e := range tab.macs {
@@ -980,9 +986,9 @@ func mergeInvariants(t *testing.T, r *rand.Rand, rounds int) {
 		for _, s := range extra {
 			tab.Add(s)
 		}
-		more := Merge(tab, in)
+		more := mergeAll(tab, in)
 		in.Assets = apply(in.Assets, more)
-		if c := Merge(tab, in); len(c) != 0 {
+		if c := mergeAll(tab, in); len(c) != 0 {
 			t.Fatalf("round %d: a third merge without news says\n  %s\nafter\n  %s\nfrom %+v then %+v", round, showAll(c), showAll(more), ss, extra)
 		}
 		reported := map[string]bool{}
@@ -1066,7 +1072,7 @@ func TestMACListIsCapped(t *testing.T) {
 		tab.Add(seen(port(i+1), "lldp", "", chassis("mac:"+thirdMAC)))
 	}
 	var in MergeInput
-	in.Assets = apply(nil, Merge(tab, in))
+	in.Assets = apply(nil, mergeAll(tab, in))
 	list := func() []string {
 		if in.Assets[0].ExternalID != "mac:"+thirdMAC {
 			t.Fatalf("first asset = %s, want the chassis", in.Assets[0].ExternalID)
@@ -1077,20 +1083,20 @@ func TestMACListIsCapped(t *testing.T) {
 		t.Errorf("list = %v", l)
 	}
 	in.Late = true
-	if c := Merge(tab, in); len(c) != 0 {
+	if c := mergeAll(tab, in); len(c) != 0 {
 		t.Errorf("late merge without news: %s", showAll(c))
 	}
 	// A port beyond the list becomes a device. The count does not go back.
 	tab.Add(seen(port(70), "arp", foreign))
-	if c := Merge(tab, in); len(c) != 1 || c[0].Asset.ExternalID != "mac:"+port(70) {
+	if c := mergeAll(tab, in); len(c) != 1 || c[0].Asset.ExternalID != "mac:"+port(70) {
 		t.Errorf("a port got an address: %s", showAll(c))
 	}
 	tab.Add(seen(port(0), "lldp", "", chassis("mac:"+thirdMAC)))
-	in.Assets = apply(in.Assets, Merge(tab, in))
+	in.Assets = apply(in.Assets, mergeAll(tab, in))
 	if l := list(); len(l) != 65 || l[0] != port(0) || l[63] != port(63) || l[64] != "+6" {
 		t.Errorf("extended list = %v", l)
 	}
-	if c := Merge(tab, in); len(c) != 0 {
+	if c := mergeAll(tab, in); len(c) != 0 {
 		t.Errorf("a further merge without news: %s", showAll(c))
 	}
 }
@@ -1102,13 +1108,13 @@ func TestCutOffPortHidesOnlyItself(t *testing.T) {
 	for i := range maxAddrsPerMAC + 1 {
 		tab.Add(seen(hostMAC, "ndp", fmt.Sprintf("fe80::%x", i+1)))
 	}
-	got := showAll(Merge(tab, MergeInput{ExcludePrefixes: prefixes("192.0.2.0/24")}))
+	got := showAll(mergeAll(tab, MergeInput{ExcludePrefixes: prefixes("192.0.2.0/24")}))
 	if want := "new mac:" + thirdMAC + " l2_macs=" + otherMAC + " l2_only=true l2_source=lldp" + notScanned("no_address"); got != want {
 		t.Errorf("got  %s\nwant %s", got, want)
 	}
 	// Without exclusions it is reported, but not merged: what did not fit may be
 	// an address of its own.
-	c := Merge(tab, MergeInput{})
+	c := mergeAll(tab, MergeInput{})
 	if len(c) != 2 || c[0].Asset.ExternalID != "mac:"+hostMAC || c[1].Asset.Classification.Evidence["l2_macs"] != otherMAC {
 		t.Errorf("without exclusions: %d changes, want the cut-off port and the chassis", len(c))
 	}
@@ -1137,7 +1143,7 @@ func TestMergeScales(t *testing.T) {
 			return []Sighting{seen(nthMAC(i), "arp", foreign, probed), seen(nthMAC(i), "ndp", "fe80::1")}
 		}},
 	}
-	Merge(tableOf(seen(hostMAC, "stp", "")), MergeInput{}) // load the vendor list
+	mergeAll(tableOf(seen(hostMAC, "stp", "")), MergeInput{}) // load the vendor list
 
 	// Filling the tables takes longer than merging them, so that part runs at once.
 	sizes := [...]int{maxMACs / 32, maxMACs / 4, maxMACs}
@@ -1167,7 +1173,7 @@ func TestMergeScales(t *testing.T) {
 					// few milliseconds of the small table.
 					start, n := time.Now(), 0
 					for n == 0 || time.Since(start) < 100*time.Millisecond {
-						Merge(tables[i][j], MergeInput{Scope: prefixes("192.168.10.0/24"), Assets: sh.assets})
+						mergeAll(tables[i][j], MergeInput{Scope: prefixes("192.168.10.0/24"), Assets: sh.assets})
 						n++
 					}
 					best = min(best, time.Since(start)/time.Duration(n))
@@ -1205,7 +1211,7 @@ func TestTableConcurrent(t *testing.T) {
 			for i := range 500 {
 				tab.Add(seen(nthMAC(i%50), "arp", nthAddr(i+1), on(fmt.Sprintf("eth%d", g)), called("n")))
 				if i%100 == 0 {
-					Merge(tab, MergeInput{})
+					mergeAll(tab, MergeInput{})
 					tab.ForeignIPv4(nil)
 					tab.RandomisedMACs("eth0")
 					tab.Dropped("eth0")
@@ -1214,7 +1220,7 @@ func TestTableConcurrent(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if got := len(Merge(tab, MergeInput{})); got != 50 {
+	if got := len(mergeAll(tab, MergeInput{})); got != 50 {
 		t.Errorf("devices = %d, want 50", got)
 	}
 }

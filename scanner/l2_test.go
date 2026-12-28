@@ -5,6 +5,7 @@ package scanner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/netip"
@@ -658,5 +659,95 @@ func TestExcludedAddressSendsNoHostEvent(t *testing.T) {
 	}
 	if !reflect.DeepEqual(seen, map[string]int{"10.1.0.8": 2}) { // it answered, and its asset
 		t.Errorf("host events = %v", seen)
+	}
+}
+
+// TestExcludedIPv4HostIsNotDialledOverIPv6: nothing links an excluded address to
+// the IPv6 traffic of the same host, so no host known only by IPv6 is contacted.
+func TestExcludedIPv4HostIsNotDialledOverIPv6(t *testing.T) {
+	dials := recordDials(t)
+	useL2(t, &fakeL2{}, heard(macA, "ndp", "fe80::9", "fd00::9"), heard(macB, "arp", "10.1.0.8"))
+	cfg := l2Config()
+	cfg.L2.ExcludePrefixes = []string{"10.1.0.9"}
+	cfg.ExtraStages = []Stage{func(_ context.Context, sc *ScanContext) error {
+		if dial, skip := sc.PortTarget("mac:" + macA); dial != "" || skip != "foreign_range" {
+			t.Errorf("PortTarget = %q, %q", dial, skip)
+		}
+		if err := sc.RecordOpenPorts("mac:"+macA, openPorts(22)); !errors.Is(err, ErrOutsideScope) {
+			t.Errorf("RecordOpenPorts: %v", err)
+		}
+		return nil
+	}}
+	pl := mustRun(t, cfg)
+	wantDials(t, dials(), "10.1.0.8:22")
+	a := byID(t, pl, "mac:"+macA)
+	wantNotes(t, a, "not_scanned/foreign_range", "true")
+	if len(a.Services) != 0 {
+		t.Errorf("services = %v", a.Services)
+	}
+}
+
+// TestFloodDoesNotSwellThePayload: a device that invents others must not make the
+// result too large to send, nor push out the real ones.
+func TestFloodDoesNotSwellThePayload(t *testing.T) {
+	const macLate = "00:11:22:00:00:0e"
+	for name, perMAC := range map[string]int{"many MACs": 1, "many addresses": 60} {
+		t.Run(name, func(t *testing.T) {
+			countBuiltins(t)
+			f := useL2(t, &fakeL2{}, heard(macA, "stp"))
+			f.coverage = append(f.coverage, l2.Coverage{Interface: "eth1", Level: "full"})
+			sweep(sweepOne("swept", "10.1.0.7", macB), host("swept too", "10.1.0.6"))
+			flood := func(from byte, first, end int) {
+				for i := first; i < end; i++ {
+					s := heard(net.HardwareAddr{0, 0x11, 0x33, from, byte(i >> 8), byte(i)}.String(), "mdns")
+					s.Hostname = strings.Repeat("<", 253) // six bytes each in JSON
+					for k := range perMAC {
+						s.Addrs = append(s.Addrs, netip.AddrFrom16([16]byte{0xfd, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, byte(i >> 8), byte(i), from + 1, byte(k + 1)}))
+					}
+					f.table.Add(s)
+				}
+			}
+			f.wait = func(context.Context) {
+				flood(0, 0, 5000)
+				// Real devices, after thousands of others.
+				f.table.Add(heard(macC, "arp", "10.1.0.8"))
+				answer := heard(macLate, "arp", "192.168.77.4")
+				answer.Probed = true
+				f.table.Add(answer)
+				f.table.Add(heard(macB, "arp", "10.1.0.7"))
+				flood(0, 5000, 60000)
+			}
+			cfg := l2Config()
+			cfg.ExtraStages = []Stage{func(context.Context, *ScanContext) error {
+				flood(1, 0, 60000) // the limit is for the run, not for each merge
+				return nil
+			}}
+			pl := mustRun(t, cfg)
+			if n := len(pl.Assets); n != 4096+2 {
+				t.Errorf("%d assets, want 4096 and the 2 of the sweep", n)
+			}
+			for _, id := range []string{"swept", "swept too", "mac:" + macA, "mac:" + macC, "mac:" + macLate} {
+				byID(t, pl, id)
+			}
+			want := []payload.L2Coverage{{Interface: "eth0", Level: "partial", Reason: "table_full", RandomisedMACs: 3}, {Interface: "eth1", Level: "full"}}
+			if !reflect.DeepEqual(pl.ScanScope.L2, want) {
+				t.Errorf("coverage = %+v", pl.ScanScope.L2)
+			}
+			aliases := 0
+			for _, a := range pl.Assets {
+				aliases += len(a.NetworkAliases)
+			}
+			if want := min(perMAC-1, 1) * 16384; aliases != want {
+				t.Errorf("%d aliases, want %d", aliases, want)
+			}
+			raw, err := json.Marshal(pl)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("%d assets, %d aliases, %.1f MB", len(pl.Assets), aliases, float64(len(raw))/1e6)
+			if len(raw) > 15e6 {
+				t.Errorf("payload has %d bytes", len(raw))
+			}
+		})
 	}
 }
