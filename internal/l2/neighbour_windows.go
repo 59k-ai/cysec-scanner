@@ -16,6 +16,8 @@ var (
 	freeMibTable   = iphlpapi.NewProc("FreeMibTable")
 )
 
+func readIPv4Neighbours() ([]neighbour, error) { return readNeighbours() }
+
 // readNeighbours reads the neighbour table of both IP versions. It sends nothing.
 func readNeighbours() ([]neighbour, error) {
 	for _, p := range []*windows.LazyProc{getIPNetTable2, freeMibTable} {

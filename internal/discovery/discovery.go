@@ -128,7 +128,9 @@ func RunScope(ctx context.Context, st *scanstate.ScanState, caps capabilities.Ca
 			st.ReportHostSeen(ip)
 		}
 	}
+	stopWatch := watchNeighbours(caps)
 	results := sweepHosts(withSweepObserver(ctx, obs), scope, caps, sweepPing)
+	confirmed := stopWatch()
 
 	// Collect live hosts into an internal set keyed by external_id. ip:<ip> is
 	// the only identity known from the sweep; L2 enrichment re-keys/harvests here
@@ -152,8 +154,17 @@ func RunScope(ctx context.Context, st *scanstate.ScanState, caps capabilities.Ca
 	// an ARP-only host is only folded into the asset set when its IP is within
 	// scope. localNetworks() stays the separate routed-vs-local yardstick for the
 	// DISC-03 encoding of hosts that DID answer the sweep.
+	//
+	// Of the hosts that did not answer, only those the system has confirmed are
+	// left in the table: a device that was switched off keeps its entry for a while.
+	// Without a way to ping, nothing made the system check its entries, so a stale
+	// one says nothing about the host and all of them count.
 	if caps.ARPCache {
-		enrichL2(entries, arpTable(), scope, localNetworks())
+		arp := arpTable()
+		if netutil.CanPing(caps) {
+			dropUnconfirmed(ctx, arp, entries, scope, confirmed)
+		}
+		enrichL2(entries, arp, scope, localNetworks())
 	}
 
 	// Own-interface MAC: a result that is one of this machine's own IPs takes the
