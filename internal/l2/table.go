@@ -243,6 +243,14 @@ func (t *Table) Dropped(iface string) bool {
 	return t.dropped[iface]
 }
 
+// has reports whether the device with this MAC was seen with a.
+func (t *Table) has(mac string, a netip.Addr) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e := t.macs[mac]
+	return e != nil && e.addrs[plain(a)] != nil
+}
+
 // RandomisedMACs returns how many locally administered MACs were seen on iface.
 // It counts every one of them, with or without an asset; the caller keeps its own
 // interfaces (bridges often have such a MAC) out of the table.

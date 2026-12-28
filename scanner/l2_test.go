@@ -751,3 +751,38 @@ func TestFloodDoesNotSwellThePayload(t *testing.T) {
 		})
 	}
 }
+
+// One line for the run, with numbers only.
+func TestUnaskedNeighboursAreLoggedOnce(t *testing.T) {
+	for name, c := range map[string]struct {
+		excluded, limit int
+		want            []string
+	}{
+		"none": {},
+		"some": {2, 5, []string{"3 because of an exclusion, 5 because of the limit"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			countBuiltins(t)
+			f := useL2(t, &fakeL2{})
+			f.coverage = []l2.Coverage{
+				{Interface: "eth0", Level: "partial", Reason: "platform_limited", UnaskedExcluded: c.excluded, UnaskedLimit: c.limit},
+				{Interface: "eth1", Level: "partial", Reason: "platform_limited", UnaskedExcluded: c.excluded / 2},
+			}
+			cfg := l2Config()
+			cfg.DetailedEvents = true
+			events, err := collect(t, context.Background(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, ev := range events {
+				if ev.Log != nil && strings.Contains(ev.Log.Message, "did not ask") {
+					got = append(got, ev.Log.Message)
+				}
+			}
+			if len(got) != len(c.want) || len(got) > 0 && !strings.Contains(got[0], c.want[0]) {
+				t.Errorf("logged %q, want %q", got, c.want)
+			}
+		})
+	}
+}

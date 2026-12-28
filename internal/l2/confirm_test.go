@@ -8,8 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/netip"
+	"os"
 	"slices"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -117,25 +120,29 @@ func TestWhoIsNotAsked(t *testing.T) {
 		replied []string
 		want    int
 	}{
-		"control":                      {link: host, list: []neighbour{stale(hostMAC, link)}, want: 1},
-		"answered the multicast echo":  {link: host, list: []neighbour{stale(hostMAC, link)}, replied: []string{link}},
-		"fresh":                        {link: host, list: []neighbour{fresh(hostMAC, link)}},
-		"ourselves":                    {link: host, list: []neighbour{stale(ownMAC, link)}},
-		"another interface":            {link: host, list: []neighbour{{iface: 999, mac: hostMAC, addr: netip.MustParseAddr(link), stale: true}}},
-		"IPv4":                         {link: host, list: []neighbour{stale(hostMAC, v4)}},
-		"not link-local":               {link: host, list: []neighbour{stale(hostMAC, "2001:db8::1"), stale(hostMAC, "fd00::1")}},
-		"no carrier":                   {link: down, list: []neighbour{stale(hostMAC, link)}},
-		"no own IPv4 address":          {link: noIPv4, list: []neighbour{stale(hostMAC, link)}},
-		"unreadable exclusion":         {link: host, opt: Options{ExcludePrefixes: []netip.Prefix{{}}}, list: []neighbour{stale(hostMAC, link)}},
-		"excluded MAC":                 {link: host, opt: Options{ExcludeMACs: []string{hostMAC}}, list: []neighbour{stale(hostMAC, link)}},
-		"another MAC excluded":         {link: host, opt: Options{ExcludeMACs: []string{otherMAC}}, list: []neighbour{stale(hostMAC, link)}, want: 1},
-		"address of an excluded MAC":   {link: host, opt: Options{ExcludeMACs: []string{otherMAC}}, list: []neighbour{stale(hostMAC, link), stale(otherMAC, link)}},
-		"excluded address":             {link: host, opt: Options{ExcludePrefixes: prefixes(link + "/128")}, list: []neighbour{stale(hostMAC, link)}},
-		"another address excluded":     {link: host, opt: Options{ExcludePrefixes: prefixes("fe80::7/128")}, list: []neighbour{stale(hostMAC, link)}, want: 1},
-		"excluded by a stale address":  {link: host, opt: Options{ExcludePrefixes: prefixes("2001:db8::1/128")}, list: []neighbour{stale(hostMAC, link), stale(hostMAC, "2001:db8::1")}},
-		"excluded by its IPv4 address": {link: host, opt: Options{ExcludePrefixes: prefixes(v4 + "/32")}, list: []neighbour{stale(hostMAC, link), stale(hostMAC, v4b), stale(hostMAC, v4)}},
-		"may have the excluded IPv4":   {link: host, opt: Options{ExcludePrefixes: prefixes(v4 + "/32")}, list: []neighbour{stale(hostMAC, link)}},
-		"has another IPv4 address":     {link: host, opt: Options{ExcludePrefixes: prefixes(v4 + "/32")}, list: []neighbour{stale(hostMAC, link), stale(hostMAC, v4b)}, want: 1},
+		"control":                        {link: host, list: []neighbour{stale(hostMAC, link)}, want: 1},
+		"answered the multicast echo":    {link: host, list: []neighbour{stale(hostMAC, link)}, replied: []string{link}},
+		"fresh":                          {link: host, list: []neighbour{fresh(hostMAC, link)}},
+		"ourselves":                      {link: host, list: []neighbour{stale(ownMAC, link)}},
+		"another interface":              {link: host, list: []neighbour{{iface: 999, mac: hostMAC, addr: netip.MustParseAddr(link), stale: true}}},
+		"being checked":                  {link: host, list: []neighbour{{mac: hostMAC, addr: netip.MustParseAddr(link), waiting: true}}, want: 1},
+		"may have the excluded IPv6":     {link: host, opt: Options{ExcludePrefixes: prefixes("2001:db8::5/128")}, list: []neighbour{stale(hostMAC, link)}},
+		"has another global address":     {link: host, opt: Options{ExcludePrefixes: prefixes("2001:db8::5/128")}, list: []neighbour{stale(hostMAC, link), stale(hostMAC, "2001:db8::6")}},
+		"wider than link-local excluded": {link: host, opt: Options{ExcludePrefixes: prefixes("fe00::/9")}, list: []neighbour{stale(hostMAC, "fe80::1")}},
+		"IPv4":                           {link: host, list: []neighbour{stale(hostMAC, v4)}},
+		"not link-local":                 {link: host, list: []neighbour{stale(hostMAC, "2001:db8::1"), stale(hostMAC, "fd00::1")}},
+		"no carrier":                     {link: down, list: []neighbour{stale(hostMAC, link)}},
+		"no own IPv4 address":            {link: noIPv4, list: []neighbour{stale(hostMAC, link)}},
+		"unreadable exclusion":           {link: host, opt: Options{ExcludePrefixes: []netip.Prefix{{}}}, list: []neighbour{stale(hostMAC, link)}},
+		"excluded MAC":                   {link: host, opt: Options{ExcludeMACs: []string{hostMAC}}, list: []neighbour{stale(hostMAC, link)}},
+		"another MAC excluded":           {link: host, opt: Options{ExcludeMACs: []string{otherMAC}}, list: []neighbour{stale(hostMAC, link)}, want: 1},
+		"address of an excluded MAC":     {link: host, opt: Options{ExcludeMACs: []string{otherMAC}}, list: []neighbour{stale(hostMAC, link), stale(otherMAC, link)}},
+		"excluded address":               {link: host, opt: Options{ExcludePrefixes: prefixes(link + "/128")}, list: []neighbour{stale(hostMAC, link)}},
+		"another address excluded":       {link: host, opt: Options{ExcludePrefixes: prefixes("fe80::7/128")}, list: []neighbour{stale(hostMAC, link)}, want: 1},
+		"excluded by a stale address":    {link: host, opt: Options{ExcludePrefixes: prefixes("2001:db8::1/128")}, list: []neighbour{stale(hostMAC, link), stale(hostMAC, "2001:db8::1")}},
+		"excluded by its IPv4 address":   {link: host, opt: Options{ExcludePrefixes: prefixes(v4 + "/32")}, list: []neighbour{stale(hostMAC, link), stale(hostMAC, v4b), stale(hostMAC, v4)}},
+		"may have the excluded IPv4":     {link: host, opt: Options{ExcludePrefixes: prefixes(v4 + "/32")}, list: []neighbour{stale(hostMAC, link)}},
+		"has another IPv4 address":       {link: host, opt: Options{ExcludePrefixes: prefixes(v4 + "/32")}, list: []neighbour{stale(hostMAC, link), stale(hostMAC, v4b)}, want: 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -231,6 +238,205 @@ func TestReducedSocketCoverage(t *testing.T) {
 				if n := len(echoes["eth0"].unicasts()); c.openErr != nil && n != 0 {
 					t.Errorf("%d requests without a socket", n)
 				}
+			})
+		})
+	}
+}
+
+// An entry that the system is checking proves nothing, whoever used it: a packet
+// of the sweep to a host that is off has this effect too.
+func TestEntryBeingCheckedIsNotPresent(t *testing.T) {
+	for _, addr := range []string{"192.168.10.9", "fe80::1"} {
+		for _, alive := range []bool{false, true} {
+			t.Run(fmt.Sprint(addr, alive), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					f := newFakeSystem(eth0())
+					n := staleEntry(f.host.links[0], hostMAC, addr)
+					n.stale, n.waiting = false, true
+					f.setNeighbours(n)
+					sys, _ := reducedSystem(f, nil)
+					table := NewTable()
+					s := start(t.Context(), Options{Listen: 12 * time.Second}, table, sys)
+					s.WaitWindow(t.Context())
+					if snap := table.snapshot(); len(snap) != 0 {
+						t.Errorf("counts as present: %v", snap)
+					}
+					// The outcome comes only after Stop has begun.
+					time.AfterFunc(6*time.Second, func() {
+						n.waiting = false
+						if alive {
+							f.setNeighbours(n)
+						} else {
+							f.setNeighbours()
+						}
+					})
+					began := time.Now()
+					s.Stop()
+					if took := time.Since(began); took > settleTime {
+						t.Errorf("Stop took %v", took)
+					}
+					if got := table.snapshot()[hostMAC] != nil; got != alive {
+						t.Errorf("found: %v, want %v", got, alive)
+					}
+				})
+			})
+		}
+	}
+}
+
+func TestStopWaitsOnlyForOpenChecks(t *testing.T) {
+	for name, c := range map[string]struct {
+		known, cancel bool
+		want          time.Duration
+	}{
+		"never settled": {want: settleTime},
+		"known already": {known: true},
+		"cancelled":     {cancel: true, want: 2 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFakeSystem(eth0())
+				n := staleEntry(f.host.links[0], hostMAC, "192.168.10.9")
+				n.stale = false
+				if c.known {
+					f.setNeighbours(n)
+				}
+				sys, _ := reducedSystem(f, nil)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				s := start(ctx, Options{Listen: time.Second}, NewTable(), sys)
+				s.WaitWindow(t.Context())
+				n.waiting = true
+				f.setNeighbours(n)
+				if c.cancel {
+					time.AfterFunc(2*time.Second, cancel)
+				}
+				began := time.Now()
+				s.Stop()
+				if took := time.Since(began); took != c.want {
+					t.Errorf("Stop took %v, want %v", took, c.want)
+				}
+			})
+		})
+	}
+}
+
+// A device that turns out to be excluded after the queue was made is not asked.
+func TestExclusionIsCheckedBeforeSending(t *testing.T) {
+	const third = "00:00:5e:00:53:33"
+	for name, add := range map[string]neighbour{
+		"its excluded address shows": {mac: third, addr: netip.MustParseAddr("192.168.10.66")},
+		"an excluded MAC has it":     {mac: "00:00:5e:00:53:66", addr: netip.MustParseAddr("fe80::3")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFakeSystem(eth0())
+				l := f.host.links[0]
+				var list []neighbour
+				for i, mac := range []string{hostMAC, otherMAC, third} {
+					list = append(list, staleEntry(l, mac, fmt.Sprintf("fe80::%d", i+1)), staleEntry(l, mac, fmt.Sprintf("192.168.10.%d", i+20)))
+				}
+				f.setNeighbours(list...)
+				sys, echoes := reducedSystem(f, nil)
+				o := Options{Listen: 1500 * time.Millisecond, ARPPerSecond: 1, ExcludeMACs: []string{"00:00:5e:00:53:66"}, ExcludePrefixes: prefixes("192.168.10.66/32")}
+				s := start(t.Context(), o, NewTable(), sys)
+				time.Sleep(1200 * time.Millisecond)
+				add.iface = l.Index
+				f.setNeighbours(append(list, add)...)
+				s.WaitWindow(t.Context()) // reads the table again
+				time.Sleep(3 * time.Second)
+				s.Stop()
+				if got := echoes["eth0"].unicasts(); len(got) != 2 || slices.Contains(got, netip.MustParseAddr("fe80::3")) {
+					t.Errorf("asked %v, want fe80::1 and fe80::2", got)
+				}
+			})
+		})
+	}
+}
+
+func TestUnaskedAreCounted(t *testing.T) {
+	for name, c := range map[string]struct {
+		opt             Options
+		n               int
+		excluded, limit int
+	}{
+		"exclusion":            {opt: Options{ExcludePrefixes: prefixes("2001:db8::5/128")}, n: 3, excluded: 3},
+		"unreadable exclusion": {opt: Options{ExcludePrefixes: []netip.Prefix{{}}}, n: 3, excluded: 3},
+		"limit":                {n: maxUnicastEchoes + 50, limit: 50},
+		"all asked":            {n: 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFakeSystem(eth0())
+				f.setNeighbours(manyStale(f.host.links[0], c.n)...)
+				sys, _ := reducedSystem(f, nil)
+				c.opt.Listen = time.Minute
+				s := start(t.Context(), c.opt, NewTable(), sys)
+				s.WaitWindow(t.Context())
+				want := partial("eth0", "platform_limited")
+				want.UnaskedExcluded, want.UnaskedLimit = c.excluded, c.limit
+				wantCoverage(t, s.Stop(), want)
+			})
+		})
+	}
+}
+
+// What is lost during the session shows, also after a good start.
+func TestReducedLossesDuringTheSession(t *testing.T) {
+	broken := errors.New("broken")
+	for name, lose := range map[string]func(*fakeSystem, error){
+		"interfaces": func(f *fakeSystem, err error) { f.hostErr = err },
+		"neighbours": func(f *fakeSystem, err error) { f.neighErr = err },
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFakeSystem(eth0())
+				sys, _ := reducedSystem(f, nil)
+				s := start(t.Context(), Options{Listen: time.Minute}, NewTable(), sys)
+				set := func(err error) {
+					f.mu.Lock()
+					defer f.mu.Unlock()
+					lose(f, err)
+				}
+				time.Sleep(12 * time.Second)
+				set(broken)
+				time.Sleep(6 * time.Second)
+				set(nil)
+				s.WaitWindow(t.Context())
+				wantCoverage(t, s.Stop(), partial("eth0", "socket_error"))
+			})
+		})
+	}
+}
+
+func TestEchoFailures(t *testing.T) {
+	for name, c := range map[string]struct {
+		echo, unicast error
+		recovers      bool
+		want          string
+	}{
+		"echo made good":       {echo: errors.New("broken"), recovers: true, want: "platform_limited"},
+		"echo keeps failing":   {echo: errors.New("broken"), want: "socket_error"},
+		"no route":             {unicast: &net.OpError{Op: "write", Err: os.NewSyscallError("sendto", syscall.EHOSTUNREACH)}, want: "platform_limited"},
+		"no route, on Windows": {unicast: &net.OpError{Op: "write", Err: os.NewSyscallError("wsasendto", syscall.Errno(10065))}, want: "platform_limited"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFakeSystem(eth0())
+				f.setNeighbours(staleEntry(f.host.links[0], hostMAC, "fe80::1"))
+				sys, echoes := reducedSystem(f, nil)
+				e := echoes["eth0"]
+				e.echoErr = c.echo
+				e.onAsk = func(netip.Addr) (bool, error) { return false, c.unicast }
+				s := start(t.Context(), Options{Listen: time.Minute}, NewTable(), sys)
+				time.Sleep(7 * time.Second)
+				if c.recovers {
+					e.mu.Lock()
+					e.echoErr = nil
+					e.mu.Unlock()
+				}
+				s.WaitWindow(t.Context())
+				wantCoverage(t, s.Stop(), partial("eth0", c.want))
 			})
 		})
 	}

@@ -126,6 +126,7 @@ type fakeEcho struct {
 	sources []netip.Addr        // guarded by mu
 	replied map[netip.Addr]bool // guarded by mu
 	openErr error
+	echoErr error        // of echo alone, guarded by mu
 	asked   []netip.Addr // by unicast, guarded by mu
 	askedAt []time.Time
 	onAsk   func(netip.Addr) (answers bool, err error) // may be nil
@@ -147,6 +148,9 @@ func (l *fakeEcho) echoTo(a netip.Addr) error {
 func (l *fakeEcho) echo(src netip.Addr) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.echoErr != nil {
+		return l.echoErr
+	}
 	if l.openErr == nil {
 		l.sources = append(l.sources, src)
 	}
