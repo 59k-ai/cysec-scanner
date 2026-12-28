@@ -17,7 +17,8 @@ import (
 
 // Limits of a Table. Every sender on the segment is untrusted and may invent
 // MACs, addresses and names, so each dimension has its own limit, and maxItems
-// caps the addresses and names of all MACs together.
+// caps the addresses and names of all MACs together. The first address of each
+// family comes on top: others with many addresses cannot take it from a device.
 const (
 	maxMACs         = 65536
 	maxItems        = 4 * maxMACs
@@ -44,8 +45,13 @@ type Table struct {
 
 // entry is what the table knows about one MAC.
 type entry struct {
-	ifaces  []string
-	sources []string
+	// order counts the MACs seen before this one.
+	order int
+	// answered: it answered a probe of this machine, which someone who invents
+	// devices has to wait for.
+	answered bool
+	ifaces   []string
+	sources  []string
 	// vlan is the one VLAN of all frames, whether they had its tag or came in on
 	// an interface for it; vlanMixed means they differ.
 	vlan      int
@@ -106,7 +112,7 @@ func (t *Table) Add(s Sighting) {
 			t.dropped[s.Interface] = true
 			return
 		}
-		e = &entry{vlan: vlan}
+		e = &entry{order: len(t.macs), vlan: vlan}
 		t.macs[mac] = e
 	}
 	e.ifaces = insert(e.ifaces, s.Interface)
@@ -142,6 +148,7 @@ func (t *Table) Add(s Sighting) {
 			first = a
 		}
 		t.addAddr(e, a, seen)
+		e.answered = e.answered || s.Probed
 	}
 	u := plain(s.Unconfirmed)
 	if hostAddr(u) && !e.unconfirmed[u] {
@@ -168,8 +175,9 @@ func (t *Table) Add(s Sighting) {
 func (t *Table) addAddr(e *entry, a netip.Addr, seen spot) {
 	spots, known := e.addrs[a]
 	if !known || onlyProbed(spots) && seen.how != 0 {
-		claimed, answered := 0, 0
+		claimed, answered, first := 0, 0, !known
 		for b, sp := range e.addrs {
+			first = first && b.Is4() != a.Is4()
 			if !onlyProbed(sp) {
 				claimed++
 			} else if b.Is4() == a.Is4() {
@@ -182,7 +190,7 @@ func (t *Table) addAddr(e *entry, a netip.Addr, seen spot) {
 			// forgetting this one loses nothing.
 			e.proxy[family(a)] = true
 			return
-		case seen.how != 0 && claimed >= maxAddrsPerMAC, !known && !t.reserve():
+		case seen.how != 0 && claimed >= maxAddrsPerMAC, !known && !first && !t.reserve():
 			t.dropped[seen.iface] = true
 			e.truncated = true
 			return

@@ -40,7 +40,7 @@ func TestVLANSeenOnSubInterfaceAndParent(t *testing.T) {
 				s.Stop()
 
 				got := map[string]Change{}
-				for _, c := range Merge(tab, MergeInput{Scope: []netip.Prefix{netip.MustParsePrefix("172.16.20.0/24")}}) {
+				for _, c := range mergeAll(tab, MergeInput{Scope: []netip.Prefix{netip.MustParsePrefix("172.16.20.0/24")}}) {
 					got[c.Asset.ExternalID] = c
 				}
 				for id, want := range map[string]string{nthMAC(1): "20", nthMAC(2): "", nthMAC(3): "20"} {

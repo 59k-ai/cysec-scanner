@@ -33,7 +33,11 @@ var ErrL2Config = errors.New("scanner: invalid L2 discovery setting")
 //
 // A host outside the scope is recorded, not port-scanned, because its address
 // may belong to another machine once a router is on the way. The exception is an
-// IPv6 host on the same link.
+// IPv6 host on the same link, unless an IPv4 address is excluded.
+//
+// A run adds at most 4096 assets and 16384 aliases from L2 discovery, so that a
+// device that invents others cannot make the result too large to send. If there
+// are more, the coverage of the interface is partial with table_full.
 type L2Config struct {
 	// Listen (not negative) is how long the run listens before it goes on to the port stage; the
 	// sweep runs in this time. It goes on listening until the run ends. Anything
@@ -52,6 +56,12 @@ type L2Config struct {
 	// recognised as excluded only later, for want of its MAC, was already
 	// port-scanned and its events were already sent; its record is removed. They do
 	// not narrow the sweep: leave the addresses out of Config.CIDRs as well.
+	//
+	// An excluded IPv4 address says nothing about the IPv6 addresses of the device.
+	// With one set, a device without a known IPv4 address is therefore recorded,
+	// but not port-scanned (port_scan_reason foreign_range). It can be the excluded
+	// device, so exclude its MAC as well to keep it out of the results. For a device
+	// with several ports exclude every port MAC and address.
 	ExcludePrefixes []string
 	ExcludeMACs     []string
 }
@@ -127,6 +137,10 @@ type l2Run struct {
 	session l2Session // nil until start
 	started time.Time
 
+	// What the merges have added, and the interfaces with more than the limit.
+	newAssets, newAliases int
+	full                  map[string]bool
+
 	// While an asset without a MAC may still turn out to be an excluded device,
 	// its events are held back.
 	mu      sync.Mutex
@@ -136,7 +150,7 @@ type l2Run struct {
 }
 
 func newL2Run(o l2.Options, st *scanstate.ScanState, approved []netip.Prefix, em *eventEmitter) *l2Run {
-	r := &l2Run{opts: o, exclude: l2.NewExclusion(o), st: st, scope: approved, table: l2.NewTable(), held: map[string]bool{}, em: em}
+	r := &l2Run{opts: o, exclude: l2.NewExclusion(o), st: st, scope: approved, table: l2.NewTable(), held: map[string]bool{}, full: map[string]bool{}, em: em}
 	r.holding = r.exclude.HasMACs()
 	st.SetExclude(r.exclude.Asset)
 	return r
@@ -229,15 +243,19 @@ func (r *l2Run) listen(ctx context.Context) error {
 // finish stops the listener and records what the run had not recorded yet. late
 // means that the port stage is over, or was started.
 func (r *l2Run) finish(late bool) []payload.L2Coverage {
+	heard := r.stop()
+	if r.session != nil {
+		r.merge(late)
+	}
 	coverage := []payload.L2Coverage{}
-	for _, c := range r.stop() {
+	for _, c := range heard {
+		if r.full[c.Interface] {
+			c = c.TableFull()
+		}
 		coverage = append(coverage, payload.L2Coverage{Interface: c.Interface, Level: c.Level, Reason: c.Reason, RandomisedMACs: c.RandomisedMACs})
 		if c.Level != "full" {
 			r.em.log("warn", fmt.Sprintf("L2 discovery on %q is %s: %s", c.Interface, c.Level, c.Reason))
 		}
-	}
-	if r.session != nil {
-		r.merge(late)
 	}
 	return coverage
 }
@@ -251,14 +269,21 @@ func (r *l2Run) merge(late bool) {
 		excluded[mac] = true
 	}
 	additions := map[string]payload.AssetItem{}
-	for _, c := range l2.Merge(r.table, l2.MergeInput{
+	changes, full := l2.Merge(r.table, l2.MergeInput{
 		Scope: r.scope, Assets: r.st.Assets(), OwnMACs: r.session.OwnMACs(),
 		ExcludeMACs: excluded, ExcludePrefixes: r.opts.ExcludePrefixes, Late: late,
-	}) {
+		NewAssets: r.newAssets, NewAliases: r.newAliases,
+	})
+	for _, iface := range full {
+		r.full[iface] = true
+	}
+	for _, c := range changes {
+		r.newAliases += len(c.Asset.NetworkAliases)
 		if c.Existing != "" {
 			additions[c.Existing] = c.Asset
 			continue
 		}
+		r.newAssets++
 		// Before the asset, so that no one sees it without.
 		r.st.SetPortTarget(c.Asset.ExternalID, c.DialAddr, c.SkipReason)
 		r.st.AddAsset(c.Asset) // Merge makes no duplicates

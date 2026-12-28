@@ -47,6 +47,19 @@ type Coverage struct {
 	RandomisedMACs int
 }
 
+// TableFull returns c for an interface with devices or addresses that Merge had
+// no room for. A reason that comes before table_full stays.
+func (c Coverage) TableFull() Coverage {
+	switch c.Reason {
+	case reasonSocket, reasonNoCarrier, reasonStoppedEarly, reasonDropped:
+		return c
+	}
+	if c.Level != levelUnavailable {
+		c.Level, c.Reason = levelPartial, reasonTableFull
+	}
+	return c
+}
+
 // Values of Coverage.Level and Coverage.Reason.
 const (
 	levelFull        = "full"
@@ -69,7 +82,8 @@ const (
 	reasonStoppedEarly = "stopped_early"
 	// The kernel had more frames than this process could read.
 	reasonDropped = "frames_dropped"
-	// Table.Dropped: the table had no room for something.
+	// Table.Dropped: the table had no room for something. Or Merge left out
+	// something, see Coverage.TableFull.
 	reasonTableFull = "table_full"
 	// Without an own IPv4 address the session only listens there.
 	reasonNoIPv4 = "no_ipv4_address"
