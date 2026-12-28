@@ -277,6 +277,9 @@ func Run(ctx context.Context, cfg Config, sink ProgressSink) (payload.Payload, e
 	var coverage []payload.L2Coverage
 	if wire != nil && (runErr == nil || isCancel(runErr)) {
 		coverage = wire.finish(portStarted)
+		if runErr == nil {
+			runErr = ctx.Err() // the listener can take seconds to stop
+		}
 	}
 	if isCancel(runErr) && !portStarted {
 		// The partial payload lists hosts nobody scanned; say so on each of them.

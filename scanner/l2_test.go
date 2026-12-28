@@ -306,6 +306,35 @@ func TestCancelDuringSweepKeepsWhatWasHeard(t *testing.T) {
 	wantIDs(t, pl, "mac:"+macA)
 }
 
+// The listener may take seconds to stop. A cancel in that time is one of the run.
+func TestCancelWhileTheListenerStops(t *testing.T) {
+	countBuiltins(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := useL2(t, &fakeL2{}, heard(macA, "arp", "192.168.77.10"))
+	f.onStop = cancel
+	cfg := l2Config()
+	cfg.DetailedEvents = true
+	var ends []string
+	pl, err := Run(ctx, cfg, func(ev progress.Event) {
+		if ev.ScanEnd != nil {
+			ends = append(ends, ev.ScanEnd.Status)
+		}
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want a cancel", err)
+	}
+	if !slices.Equal(ends, []string{"cancelled"}) {
+		t.Errorf("scan_end %v, want cancelled", ends)
+	}
+	if pl.ScanStatus == nil || *pl.ScanStatus != payload.ScanStatusCancelled {
+		t.Errorf("status %v, want cancelled", pl.ScanStatus)
+	}
+	if byID(t, pl, "mac:"+macA); pl.ScanScope == nil || len(pl.ScanScope.L2) != 1 {
+		t.Errorf("scan scope %+v, want the coverage of one interface", pl.ScanScope)
+	}
+}
+
 func TestCancelBeforeTheRunStartsNoListener(t *testing.T) {
 	countBuiltins(t)
 	f := useL2(t, &fakeL2{})
@@ -747,6 +776,42 @@ func TestFloodDoesNotSwellThePayload(t *testing.T) {
 			t.Logf("%d assets, %d aliases, %.1f MB", len(pl.Assets), aliases, float64(len(raw))/1e6)
 			if len(raw) > 15e6 {
 				t.Errorf("payload has %d bytes", len(raw))
+			}
+		})
+	}
+}
+
+// One line for the run, with numbers only.
+func TestUnaskedNeighboursAreLoggedOnce(t *testing.T) {
+	for name, c := range map[string]struct {
+		excluded, limit, queued int
+		want                    []string
+	}{
+		"none":        {},
+		"some":        {2, 5, 4, []string{"3 because of an exclusion, 5 because of the limit of a run, 4 because the run ended first"}},
+		"only queued": {queued: 1, want: []string{"0 because of an exclusion, 0 because of the limit of a run, 1 because the run ended first"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			countBuiltins(t)
+			f := useL2(t, &fakeL2{})
+			f.coverage = []l2.Coverage{
+				{Interface: "eth0", Level: "partial", Reason: "platform_limited", UnaskedExcluded: c.excluded, UnaskedLimit: c.limit, UnaskedQueued: c.queued},
+				{Interface: "eth1", Level: "partial", Reason: "platform_limited", UnaskedExcluded: c.excluded / 2},
+			}
+			cfg := l2Config()
+			cfg.DetailedEvents = true
+			events, err := collect(t, context.Background(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, ev := range events {
+				if ev.Log != nil && strings.Contains(ev.Log.Message, "did not ask") {
+					got = append(got, ev.Log.Message)
+				}
+			}
+			if len(got) != len(c.want) || len(got) > 0 && !strings.Contains(got[0], c.want[0]) {
+				t.Errorf("logged %q, want %q", got, c.want)
 			}
 		})
 	}

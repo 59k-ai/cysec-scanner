@@ -37,9 +37,11 @@ func parseNeighbourNDP(out []byte, index map[string]int) ([]neighbour, error) {
 		if len(f) < 5 || f[3] == "permanent" || f[3] == "expired" || len(f) > 5 && strings.Contains(f[5], "p") {
 			continue
 		}
-		var stale bool
+		var stale, waiting bool
 		switch f[4] {
-		case "R", "D", "P":
+		case "R":
+		case "D", "P":
+			waiting = true
 		case "S":
 			stale = true
 		default:
@@ -49,7 +51,7 @@ func parseNeighbourNDP(out []byte, index map[string]int) ([]neighbour, error) {
 		mac, ok := ndpMAC(f[1])
 		i, known := index[f[2]]
 		if err == nil && ok && mac != hiddenMAC && known {
-			list = append(list, neighbour{iface: i, mac: mac, addr: addr.WithZone(""), stale: stale})
+			list = append(list, neighbour{iface: i, mac: mac, addr: addr.WithZone(""), stale: stale, waiting: waiting})
 		}
 	}
 	if len(list) == 0 && hidden {
@@ -87,6 +89,7 @@ const (
 // NL_NEIGHBOR_STATE
 const (
 	nlProbe     = 2
+	nlDelay     = 3
 	nlStale     = 4
 	nlReachable = 5
 )
@@ -121,10 +124,11 @@ func parseIPNetTable(b []byte) ([]neighbour, error) {
 			continue
 		}
 		out = append(out, neighbour{
-			iface: int(binary.LittleEndian.Uint32(row[28:])),
-			mac:   net.HardwareAddr(row[40:46]).String(),
-			addr:  addr,
-			stale: state == nlStale,
+			iface:   int(binary.LittleEndian.Uint32(row[28:])),
+			mac:     net.HardwareAddr(row[40:46]).String(),
+			addr:    addr,
+			stale:   state == nlStale,
+			waiting: state == nlProbe || state == nlDelay,
 		})
 	}
 	return out, nil

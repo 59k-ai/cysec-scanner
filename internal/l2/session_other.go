@@ -28,6 +28,8 @@ const (
 	readErrorPause = 100 * time.Millisecond
 )
 
+var errNotLinkLocal = errors.New("not a link-local address")
+
 // echoConn is what an icmpLink needs of its *icmp.PacketConn.
 type echoConn interface {
 	ReadFrom([]byte) (int, net.Addr, error)
@@ -69,9 +71,8 @@ func newICMPLink(iface string) *icmpLink {
 
 func (l *icmpLink) openError() error { return l.err }
 
-// echo leaves the source to the system, which picks the link-local address. It
-// leaves the checksum to the system too: on Windows that is still to be
-// confirmed with a capture.
+// echo leaves the source to the system, which picks the link-local address, and
+// the checksum too.
 func (l *icmpLink) echo(netip.Addr) error {
 	if l.conn == nil {
 		return l.err
@@ -80,26 +81,52 @@ func (l *icmpLink) echo(netip.Addr) error {
 	if err != nil {
 		return err
 	}
-	p := l.conn.IPv6PacketConn()
-	if err := p.SetMulticastInterface(i); err != nil {
+	if err := l.conn.IPv6PacketConn().SetMulticastInterface(i); err != nil {
 		return err
 	}
+	return l.request(allNodes)
+}
+
+// echoTo needs no interface to be set: the zone of a link-local address names it.
+func (l *icmpLink) echoTo(dst netip.Addr) error {
+	if l.conn == nil {
+		return l.err
+	}
+	if !linkLocal6(dst) {
+		return errNotLinkLocal
+	}
+	return l.request(dst)
+}
+
+// request sends an echo request that does not leave the link.
+func (l *icmpLink) request(dst netip.Addr) error {
+	if err := stayOnLink(l.conn.IPv6PacketConn()); err != nil {
+		return err
+	}
+	msg, to, err := l.echoMessage(dst)
+	if err != nil {
+		return err
+	}
+	_, err = l.conn.WriteTo(msg, to)
+	return err
+}
+
+func stayOnLink(p *ipv6.PacketConn) error {
 	if err := p.SetMulticastHopLimit(1); err != nil {
 		return err
 	}
+	return p.SetHopLimit(1)
+}
+
+func (l *icmpLink) echoMessage(dst netip.Addr) ([]byte, net.Addr, error) {
 	msg, err := (&icmp.Message{
 		Type: ipv6.ICMPTypeEchoRequest,
 		Body: &icmp.Echo{ID: l.id, Seq: 1, Data: make([]byte, 8)},
 	}).Marshal(nil) // the system fills in the checksum
-	if err != nil {
-		return err
-	}
-	var to net.Addr = &net.IPAddr{IP: allNodes.AsSlice(), Zone: l.iface}
 	if echoNetwork == "udp6" {
-		to = &net.UDPAddr{IP: allNodes.AsSlice(), Zone: l.iface}
+		return msg, &net.UDPAddr{IP: dst.AsSlice(), Zone: l.iface}, err
 	}
-	_, err = l.conn.WriteTo(msg, to)
-	return err
+	return msg, &net.IPAddr{IP: dst.AsSlice(), Zone: l.iface}, err
 }
 
 // read takes in the replies until the socket is closed or keeps failing. It

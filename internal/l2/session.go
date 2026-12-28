@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"net/netip"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/59k-ai/cysec-scanner/internal/netutil"
+	"github.com/59k-ai/cysec-scanner/internal/scope"
 )
 
 // Coverage says how much of the segment behind one interface a session saw.
@@ -45,6 +47,11 @@ type Coverage struct {
 	// quiet device was asked.
 	Reason         string
 	RandomisedMACs int
+	// Neighbours with an unconfirmed entry that were not asked by unicast and not
+	// found otherwise: because of an exclusion, of maxUnicastEchoes, or of the end
+	// of the session, when they were still in the queue. A device counts once, for
+	// the first of these that applies.
+	UnaskedExcluded, UnaskedLimit, UnaskedQueued int
 }
 
 // TableFull returns c for an interface with devices or addresses that Merge had
@@ -107,6 +114,12 @@ const (
 	// refreshEvery is how often the session looks at its own interfaces and at
 	// the ranges seen so far.
 	refreshEvery = 5 * time.Second
+	// maxUnicastEchoes is how many neighbours one session asks by unicast, over
+	// all interfaces.
+	maxUnicastEchoes = 256
+	// settleTime is how long Stop waits for the system to finish checking an
+	// entry. It takes 5 seconds to begin and then asks 3 times, a second apart.
+	settleTime = 8 * time.Second
 )
 
 // Options sets up a session.
@@ -141,15 +154,21 @@ type neighbour struct {
 	iface int // index
 	mac   string
 	addr  netip.Addr
-	// stale: it may be old, so it counts only if the address answered our echo.
+	// stale: it may be old, so it counts only if the address answered an echo
+	// request of ours. Otherwise a device that is long gone would look present.
 	stale bool
+	// waiting: the system has just used an old entry and is checking it. Any packet
+	// to the address has this effect, also if the device is gone, so it proves no
+	// more than a stale one. A device that is there becomes neither within seconds.
+	waiting bool
 }
 
 // echoLink is the link of the reduced version: it sees no frames. It sends the
 // echo request itself and remembers who answered.
 type echoLink interface {
 	link
-	echo(src netip.Addr) error
+	echo(src netip.Addr) error   // to all IPv6 hosts on the link
+	echoTo(dst netip.Addr) error // to one link-local address
 	answered(netip.Addr) bool
 	openError() error // why it can send nothing, or nil
 }
@@ -256,7 +275,10 @@ func readHost() (hostView, error) {
 // listens. Interfaces that come up later are not used.
 //
 // On Windows and macOS it does not listen to frames and sends no ARP request:
-// it sends the echo request and reads the neighbour table.
+// it sends the echo request and reads the neighbour table. An old entry there
+// says nothing yet, and the reply to ff02::1 may not reach us: Windows can drop
+// it before the socket. So each such neighbour that has not answered gets one echo
+// request of its own, at the rate of the ARP requests; see unconfirmed.
 type Session struct {
 	opt     Options
 	exclude exclusions
@@ -274,11 +296,14 @@ type Session struct {
 	tableDenied  atomic.Bool // for want of rights
 
 	// Only for the probe goroutine, and for Stop once that has ended.
-	asked  map[arpTarget]bool
-	over   map[string]bool // interfaces that had addresses beyond the budget
-	tagged map[string]bool // arpPlan.taggedOnly of the last plan
-	noHost bool            // the interfaces could not be read at some point
-	ended  time.Time
+	asked     map[arpTarget]bool
+	unicast   map[arpTarget]bool   // neighbours asked by unicast
+	targetMAC map[arpTarget]string // of those in the queue or asked
+	unasked   map[arpTarget]unasked
+	over      map[string]bool // interfaces that had addresses beyond the budget
+	tagged    map[string]bool // arpPlan.taggedOnly of the last plan
+	noHost    bool            // the interfaces could not be read at some point
+	ended     time.Time
 
 	stop   sync.Once
 	result []Coverage
@@ -293,12 +318,13 @@ type port struct {
 
 	failed atomic.Bool // some socket call failed
 	dead   atomic.Bool // the reader has ended
-	gaveUp atomic.Bool // it ended on an error
 
 	// Like the last fields of Session.
-	lost      bool
-	noCarrier bool // at some point
-	echoed    bool // the echo request went out
+	lost       bool
+	noCarrier  bool // at some point
+	echoed     bool // the echo request went out
+	echoedAt   time.Time
+	echoFailed bool // the last try did
 }
 
 // Start opens a socket on every physical interface, listens on it and starts to
@@ -317,7 +343,7 @@ func start(ctx context.Context, o Options, t *Table, sys system) *Session {
 		o.ARPPerSecond = defaultARPPerSecond
 	}
 	o.ARPPerSecond = min(o.ARPPerSecond, maxARPPerSecond)
-	s := &Session{opt: o, exclude: readExclusions(o), table: t, sys: sys, started: time.Now(), asked: map[arpTarget]bool{}, over: map[string]bool{}}
+	s := &Session{opt: o, exclude: readExclusions(o), table: t, sys: sys, started: time.Now(), asked: map[arpTarget]bool{}, unicast: map[arpTarget]bool{}, targetMAC: map[arpTarget]string{}, unasked: map[arpTarget]unasked{}, over: map[string]bool{}}
 	s.ctx, s.cancel = context.WithCancel(ctx)
 	host, err := sys.host()
 	s.view.Store(&host)
@@ -395,11 +421,11 @@ func (s *Session) WaitWindow(ctx context.Context) {
 
 // Stop ends the session and returns the coverage of each physical interface, by
 // name. If the interfaces could not be listed there is one entry without a name.
-// A second call returns the same.
+// A second call returns the same. It can take settleTime, unless ctx ends.
 func (s *Session) Stop() []Coverage {
 	s.stop.Do(func() {
 		if s.ctx.Err() == nil {
-			s.readNeighbours()
+			s.settle()
 		}
 		s.cancel()
 		s.wg.Wait()
@@ -430,7 +456,9 @@ func (s *Session) coverage() []Coverage {
 			c.Level, c.Reason = levelUnavailable, p.reason
 		case s.sys.reduced:
 			c.Level, c.Reason = s.reducedCoverage(p)
-		case p.failed.Load() || s.noNeighbours.Load() || s.noHost:
+			n := s.countUnasked(p.name)
+			c.UnaskedExcluded, c.UnaskedLimit, c.UnaskedQueued = n[unaskedExcluded], n[unaskedLimit], n[unaskedQueued]
+		case p.failed.Load() || p.echoFailed || s.noNeighbours.Load() || s.noHost:
 			c.Reason = reasonSocket
 		case p.noCarrier:
 			c.Reason = reasonNoCarrier
@@ -461,13 +489,14 @@ func (s *Session) coverage() []Coverage {
 // reducedCoverage is partial whatever else happened. Without the neighbour
 // table nothing is recorded, also if the echo request went out.
 func (s *Session) reducedCoverage(p *port) (level, reason string) {
+	e, ok := p.link.(echoLink)
 	if s.tableRead.Load() {
-		if p.gaveUp.Load() { // replies were missed
+		// Not asked, or something was missed.
+		if p.failed.Load() || p.echoFailed || s.noNeighbours.Load() || s.noHost || ok && e.openError() != nil {
 			return levelPartial, reasonSocket
 		}
 		return levelPartial, reasonPlatform
 	}
-	e, ok := p.link.(echoLink)
 	if s.tableDenied.Load() || ok && errors.Is(e.openError(), fs.ErrPermission) {
 		return levelUnavailable, reasonNoPermission
 	}
@@ -489,7 +518,6 @@ func (s *Session) listen(p *port) {
 			p.failed.Store(true)
 		default:
 			p.failed.Store(true)
-			p.gaveUp.Store(true)
 			return
 		}
 	}
@@ -511,26 +539,190 @@ func (s *Session) observe(p *port, frame []byte, vlan int) {
 }
 
 // readNeighbours adds the kernel's IPv6 neighbours. Such an entry says that
-// this machine asked for the address, so it counts as an answer.
-func (s *Session) readNeighbours() {
+// this machine asked for the address, so it counts as an answer. It returns the
+// whole table.
+func (s *Session) readNeighbours() []neighbour {
 	list, err := s.sys.neighbours()
 	if err != nil {
 		s.noNeighbours.Store(true)
 		if errors.Is(err, fs.ErrPermission) {
 			s.tableDenied.Store(true)
 		}
-		return
+		return nil
 	}
 	s.tableRead.Store(true)
 	host := s.view.Load()
 	own := host.macs
 	for _, n := range list {
 		for _, p := range s.ports {
-			if p.index == n.iface && p.link != nil && !own[n.mac] && (!n.stale || answered(p.link, n.addr)) {
+			if p.index == n.iface && p.link != nil && !own[n.mac] && present(p, n) {
 				s.table.Add(Sighting{Interface: p.name, MAC: n.mac, LinkVLAN: host.vlans[p.index], Source: "neighbour", Addrs: []netip.Addr{n.addr}, Probed: true})
 			}
 		}
 	}
+	return list
+}
+
+// present reports whether an entry shows that the neighbour is there now.
+func present(p *port, n neighbour) bool {
+	return !n.stale && !n.waiting || answered(p.link, n.addr)
+}
+
+// checking reports whether the system is still checking an entry that would add
+// something to the table.
+func (s *Session) checking(list []neighbour) bool {
+	own := s.view.Load().macs
+	return slices.ContainsFunc(list, func(n neighbour) bool {
+		return n.waiting && !own[n.mac] && !s.table.has(n.mac, n.addr) && slices.ContainsFunc(s.ports, func(p *port) bool {
+			return p.index == n.iface && p.link != nil && !present(p, n)
+		})
+	})
+}
+
+// settle reads the neighbours for the last time. If the system is just checking
+// one, it reads again until that has an outcome, for at most settleTime.
+func (s *Session) settle() {
+	end := time.Now().Add(settleTime)
+	for s.checking(s.readNeighbours()) && time.Now().Before(end) {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+// unasked is why a neighbour was not asked by unicast.
+type unasked struct {
+	mac    string
+	reason unaskedReason
+}
+
+type unaskedReason int
+
+// For a device with several addresses the highest one counts.
+const (
+	unaskedQueued   unaskedReason = iota + 1 // the session ended first
+	unaskedLimit                             // maxUnicastEchoes
+	unaskedExcluded                          // it is or may be excluded
+)
+
+// unconfirmed returns the neighbours to ask by unicast: those with an entry that
+// proves nothing and that did not answer the echo request to ff02::1, once each
+// and at most maxUnicastEchoes in a session.
+//
+// Only link-local addresses, as these cannot leave the link or the interface,
+// and every IPv6 host has one. A device that is or may be excluded is not asked.
+// With an excluded IPv4 address that is one without a known IPv4 address. With an
+// excluded IPv6 range beyond link-local it is every one: a host has several such
+// addresses, so those we know do not rule out another.
+func (s *Session) unconfirmed(host hostView, list []neighbour) []arpTarget {
+	macs, addrs := s.table.excludedDevices(s.exclude)
+	hasIPv4 := map[string]bool{}
+	for _, n := range list { // unconfirmed entries too, which are not in the table
+		hasIPv4[n.mac] = hasIPv4[n.mac] || n.addr.Is4()
+		if s.exclude.macs[n.mac] || scope.Contains(s.exclude.prefixes, n.addr) {
+			macs[n.mac] = true
+		}
+	}
+	for _, n := range list {
+		if macs[n.mac] {
+			addrs[n.addr] = true
+		}
+	}
+	noIPv4, nobody := false, s.exclude.unreadable
+	for _, p := range s.exclude.prefixes {
+		switch {
+		case p.Addr().Is4():
+			noIPv4 = true
+		case !linkLocal6(p.Addr()) || p.Bits() < 10: // fe80::/10
+			nobody = true
+		}
+	}
+	// The queue is made anew, without the entries that are gone.
+	maps.DeleteFunc(s.unasked, func(_ arpTarget, u unasked) bool { return u.reason == unaskedQueued })
+	var out []arpTarget
+	for _, i := range host.links {
+		p, l := s.sender(host, i.Name)
+		if p == nil {
+			continue
+		}
+		e, ok := p.link.(echoLink)
+		if _, may := echoSource(l); !ok || !may || e.openError() != nil {
+			continue
+		}
+		// The replies to ff02::1 come first, and save most of these requests.
+		if !s.exclude.any && (!p.echoed || time.Since(p.echoedAt) < refreshEvery) {
+			continue
+		}
+		for _, n := range list {
+			target := arpTarget{iface: p.name, addr: n.addr}
+			_, done := s.unicast[target]
+			switch {
+			case n.iface != p.index || !linkLocal6(n.addr) || host.macs[n.mac] || host.addrs[n.addr]:
+			case done || present(p, n):
+			case nobody || addrs[n.addr] || noIPv4 && !hasIPv4[n.mac]:
+				s.unasked[target] = unasked{n.mac, unaskedExcluded}
+			case len(s.unicast)+len(out) >= maxUnicastEchoes:
+				s.unasked[target] = unasked{n.mac, unaskedLimit}
+			default:
+				s.targetMAC[target] = n.mac
+				s.unasked[target] = unasked{n.mac, unaskedQueued} // until it is sent
+				out = append(out, target)
+			}
+		}
+	}
+	return out
+}
+
+// askNeighbour sends one echo request by unicast, and reports whether it did. A
+// device that turned out to be excluded since the queue was made is left out.
+func (s *Session) askNeighbour(target arpTarget) bool {
+	p, _ := s.sender(*s.view.Load(), target.iface)
+	if p == nil || answered(p.link, target.addr) {
+		return false
+	}
+	e, ok := p.link.(echoLink)
+	if !ok {
+		return false
+	}
+	// By MAC too: an unconfirmed address is not in the table.
+	mac := s.targetMAC[target]
+	if macs, _ := s.table.excludedDevices(s.exclude); macs[mac] || s.table.heldByExcluded(target.addr, s.exclude) {
+		s.unasked[target] = unasked{mac, unaskedExcluded}
+		return false
+	}
+	s.unicast[target] = true
+	delete(s.unasked, target)
+	if err := e.echoTo(target.addr); err != nil && !unreachable(err) {
+		p.failed.Store(true)
+	}
+	return true
+}
+
+// countUnasked counts the devices on iface that were not asked and not found
+// otherwise, by reason.
+func (s *Session) countUnasked(iface string) map[unaskedReason]int {
+	why := map[string]unaskedReason{} // by MAC
+	for target, u := range s.unasked {
+		if target.iface == iface && !s.table.has(u.mac, target.addr) {
+			why[u.mac] = max(why[u.mac], u.reason)
+		}
+	}
+	n := map[unaskedReason]int{}
+	for _, reason := range why {
+		n[reason]++
+	}
+	return n
+}
+
+// unreachable reports an error that is about one destination and not about the
+// socket.
+func unreachable(err error) bool {
+	return slices.ContainsFunc([]syscall.Errno{
+		syscall.EHOSTUNREACH, syscall.ENETUNREACH, syscall.EHOSTDOWN,
+		10051, 10064, 10065, // the same on Windows: WSAENETUNREACH, WSAEHOSTDOWN, WSAEHOSTUNREACH
+	}, func(e syscall.Errno) bool { return errors.Is(err, e) })
 }
 
 func answered(l link, a netip.Addr) bool {
@@ -542,6 +734,10 @@ func answered(l link, a netip.Addr) bool {
 func (s *Session) probe() {
 	// Rounded up, so that no second has more requests than allowed.
 	interval := (time.Second + time.Duration(s.opt.ARPPerSecond) - 1) / time.Duration(s.opt.ARPPerSecond)
+	ask := s.ask
+	if s.sys.reduced {
+		ask = s.askNeighbour
+	}
 	var queue []arpTarget
 	var nextARP, nextRefresh time.Time
 	timer := time.NewTimer(0)
@@ -565,7 +761,7 @@ func (s *Session) probe() {
 				s.echo(host)
 				if s.sys.reduced {
 					// Often, as an entry is fresh for seconds only.
-					s.readNeighbours()
+					queue = s.unconfirmed(host, s.readNeighbours())
 				} else {
 					queue = s.pending(host)
 				}
@@ -574,7 +770,7 @@ func (s *Session) probe() {
 		}
 		if len(queue) > 0 && !time.Now().Before(nextARP) {
 			var ran bool
-			if nextARP, ran = s.sys.pace.do(interval, func() bool { return s.ask(queue[0]) }); ran {
+			if nextARP, ran = s.sys.pace.do(interval, func() bool { return ask(queue[0]) }); ran {
 				queue = queue[1:]
 			}
 		}
@@ -644,9 +840,8 @@ func (s *Session) echo(host hostView) {
 		if p == nil || p.echoed {
 			continue
 		}
-		_, hasIPv4 := ownIPv4(l, netip.Addr{})
-		src, ok := ownLinkLocal(l)
-		if !ok || !hasIPv4 {
+		src, ok := echoSource(l)
+		if !ok {
 			continue
 		}
 		var err error
@@ -658,12 +853,20 @@ func (s *Session) echo(host hostView) {
 				err = p.link.send(frame)
 			}
 		}
-		if err != nil {
-			p.failed.Store(true)
+		if p.echoFailed = err != nil; p.echoFailed { // it is tried again
 			continue
 		}
-		p.echoed = true
+		p.echoed, p.echoedAt = true, time.Now()
 	}
+}
+
+// echoSource returns the link-local address of l. An interface without an IPv4
+// address sends nothing.
+func echoSource(l netutil.Interface) (netip.Addr, bool) {
+	if _, ok := ownIPv4(l, netip.Addr{}); !ok {
+		return netip.Addr{}, false
+	}
+	return ownLinkLocal(l)
 }
 
 // sender returns the port to send on and the interface as it is now, or nil if

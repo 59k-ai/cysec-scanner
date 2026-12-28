@@ -248,6 +248,7 @@ func (r *l2Run) finish(late bool) []payload.L2Coverage {
 		r.merge(late)
 	}
 	coverage := []payload.L2Coverage{}
+	excluded, limit, queued := 0, 0, 0
 	for _, c := range heard {
 		if r.full[c.Interface] {
 			c = c.TableFull()
@@ -256,6 +257,13 @@ func (r *l2Run) finish(late bool) []payload.L2Coverage {
 		if c.Level != "full" {
 			r.em.log("warn", fmt.Sprintf("L2 discovery on %q is %s: %s", c.Interface, c.Level, c.Reason))
 		}
+		excluded += c.UnaskedExcluded
+		limit += c.UnaskedLimit
+		queued += c.UnaskedQueued
+	}
+	if excluded+limit+queued > 0 {
+		r.em.log("warn", fmt.Sprintf("L2 discovery did not ask some IPv6 neighbours whether they are still there: "+
+			"%d because of an exclusion, %d because of the limit of a run, %d because the run ended first", excluded, limit, queued))
 	}
 	return coverage
 }
