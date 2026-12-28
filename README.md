@@ -113,10 +113,17 @@ On Windows and macOS L2 discovery is reduced: one ICMPv6 echo request to
 `ff02::1` for each interface that has an IPv4 address, and the neighbour table
 of the system (`GetIpNetTable2`, `ndp -an`). It sends no ARP request and does not
 listen for other traffic; its ICMPv6 socket keeps only the addresses that
-replied. The coverage is reported as `partial` / `platform_limited`. Windows
-needs administrator rights for the echo request; there the socket is a raw one,
-to which the system also hands other ICMPv6 messages, and they are dropped
-unread beyond their type. macOS 27 hides the neighbour table from processes
+replied. An old entry in the table does not prove that the device is still there,
+and Windows can drop the replies to `ff02::1` before they reach the socket. So a neighbour with such
+an entry that has not answered gets one echo request of its own, at its link-local
+address: at most 256 in a run, at the rate of the ARP requests, and with hop
+limit 1. It is listed only if it answers or the system confirms the entry. An
+excluded device is not asked; with an excluded IPv4 address, neither is one whose
+IPv4 address is unknown. The coverage is reported as `partial` /
+`platform_limited`, or as `partial` / `socket_error` if the ICMPv6 socket was
+refused or failed. On Windows that socket is a raw one, which some versions may
+give only to administrators. The system also hands it other ICMPv6 messages, and
+they are dropped unread beyond their type. macOS 27 hides the neighbour table from processes
 without administrator rights, and the coverage is then `unavailable` /
 `no_permission`.
 

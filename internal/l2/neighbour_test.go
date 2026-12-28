@@ -37,11 +37,12 @@ fe80::e%en0                     00:11:22
 	n := func(i int, mac, addr string, stale bool) neighbour {
 		return neighbour{iface: i, mac: mac, addr: netip.MustParseAddr(addr), stale: stale}
 	}
+	waiting := func(n neighbour) neighbour { n.waiting = true; return n }
 	want := []neighbour{
 		n(4, "00:11:22:0a:0b:0c", "fe80::1", false),
 		n(4, "00:11:22:00:00:02", "fe80::2", true),
-		n(4, "00:11:22:00:00:03", "fe80::3", false),
-		n(4, "00:11:22:00:00:04", "fe80::4", false),
+		waiting(n(4, "00:11:22:00:00:03", "fe80::3", false)),
+		waiting(n(4, "00:11:22:00:00:04", "fe80::4", false)),
 		n(5, "00:11:22:00:00:05", "2001:db8::5", false),
 	}
 	index := map[string]int{"en0": 4, "en1": 5}
@@ -106,7 +107,8 @@ func TestParseIPNetTable(t *testing.T) {
 	n := func(addr string, stale bool) neighbour {
 		return neighbour{iface: 7, mac: hostMAC, addr: netip.MustParseAddr(addr), stale: stale}
 	}
-	want := []neighbour{n("192.168.10.9", false), n("fe80::9", true), n("fe80::a", false), n("fe80::b", false)}
+	waiting := func(n neighbour) neighbour { n.waiting = true; return n }
+	want := []neighbour{n("192.168.10.9", false), n("fe80::9", true), waiting(n("fe80::a", false)), waiting(n("fe80::b", false))}
 	got, err := parseIPNetTable(table)
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Errorf("got %v, %v; want %v", got, err, want)
@@ -121,9 +123,25 @@ func TestParseIPNetTable(t *testing.T) {
 // fakeEcho is the reduced kind of link: it sends the echo request itself.
 type fakeEcho struct {
 	*fakeLink
-	sources []netip.Addr // guarded by mu
-	replied map[netip.Addr]bool
+	sources []netip.Addr        // guarded by mu
+	replied map[netip.Addr]bool // guarded by mu
 	openErr error
+	asked   []netip.Addr // by unicast, guarded by mu
+	askedAt []time.Time
+	onAsk   func(netip.Addr) (answers bool, err error) // may be nil
+}
+
+func (l *fakeEcho) echoTo(a netip.Addr) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.asked = append(l.asked, a)
+	l.askedAt = append(l.askedAt, time.Now())
+	if l.onAsk == nil {
+		return nil
+	}
+	answers, err := l.onAsk(a)
+	l.replied[a] = l.replied[a] || answers
+	return err
 }
 
 func (l *fakeEcho) echo(src netip.Addr) error {
@@ -134,8 +152,12 @@ func (l *fakeEcho) echo(src netip.Addr) error {
 	}
 	return l.openErr
 }
-func (l *fakeEcho) answered(a netip.Addr) bool { return l.replied[a] }
-func (l *fakeEcho) openError() error           { return l.openErr }
+func (l *fakeEcho) answered(a netip.Addr) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.replied[a]
+}
+func (l *fakeEcho) openError() error { return l.openErr }
 
 func (l *fakeEcho) echoed() int {
 	l.mu.Lock()
@@ -210,7 +232,7 @@ func TestReducedFailures(t *testing.T) {
 		socket, table error
 		want          Coverage
 	}{
-		"no socket":       {denied, nil, partial("eth0", "platform_limited")},
+		"no socket":       {denied, nil, partial("eth0", "socket_error")},
 		"no table":        {nil, broken, Coverage{Interface: "eth0", Level: "unavailable", Reason: "socket_error"}},
 		"table forbidden": {nil, denied, Coverage{Interface: "eth0", Level: "unavailable", Reason: "no_permission"}},
 		"neither":         {denied, broken, Coverage{Interface: "eth0", Level: "unavailable", Reason: "no_permission"}},

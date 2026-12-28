@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io/fs"
 	"net"
+	"net/netip"
 	"os"
 	"syscall"
 	"testing"
@@ -76,6 +77,56 @@ func TestEchoReadGoesOnAfterErrors(t *testing.T) {
 				t.Errorf("error %v after %d reads with %d replies; want %v, %d, %d", err, conn.reads, len(l.replies), c.want, c.reads, c.replies)
 			}
 		})
+	}
+}
+
+func TestEchoMessage(t *testing.T) {
+	l := newICMPLink("eth0")
+	l.id = 7
+	for _, dst := range []string{"ff02::1", "fe80::1"} {
+		b, to, err := l.echoMessage(netip.MustParseAddr(dst))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The zone keeps the request on the interface.
+		if to.String() != dst+"%eth0" && to.String() != "["+dst+"%eth0]:0" {
+			t.Errorf("sent to %v, want %s on eth0", to, dst)
+		}
+		m, err := icmp.ParseMessage(protoICMPv6, b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e, ok := m.Body.(*icmp.Echo); !ok || m.Type != ipv6.ICMPTypeEchoRequest || e.ID != 7 {
+			t.Errorf("message to %s: %+v", dst, m)
+		}
+	}
+}
+
+func TestEchoToLinkLocalOnly(t *testing.T) {
+	l := newICMPLink("eth0")
+	l.conn = &fakeConn{} // a write would panic
+	for _, dst := range []string{"2001:db8::1", "fd00::1", "192.0.2.1", "ff02::1"} {
+		if err := l.echoTo(netip.MustParseAddr(dst)); !errors.Is(err, errNotLinkLocal) {
+			t.Errorf("%s: %v", dst, err)
+		}
+	}
+}
+
+// The socket is on the loopback address and sends nothing.
+func TestEchoStaysOnTheLink(t *testing.T) {
+	c, err := net.ListenPacket("udp6", "[::1]:0")
+	if err != nil {
+		t.Skip("no IPv6 here:", err)
+	}
+	defer func() { _ = c.Close() }()
+	p := ipv6.NewPacketConn(c)
+	if err := stayOnLink(p); err != nil {
+		t.Fatal(err)
+	}
+	one, err1 := p.HopLimit()
+	many, err2 := p.MulticastHopLimit()
+	if one != 1 || many != 1 || err1 != nil || err2 != nil {
+		t.Errorf("hop limits %d (%v) and %d (%v), want 1", one, err1, many, err2)
 	}
 }
 
