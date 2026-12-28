@@ -85,7 +85,7 @@ func TestParseNeighbours(t *testing.T) {
 	dump = append(dump, neighbourMsg(unix.AF_INET6, 3, unix.NUD_STALE, 0, confirmed)...)
 	dump = append(dump, neighbourMsg(unix.AF_INET6, 3, unix.NUD_STALE, 0, changed)...)
 
-	got, err := parseNeighbours(dump)
+	got, err := parseNeighbours(dump, unix.AF_INET6)
 	var want []neighbour
 	for i := 1; i <= 4; i++ {
 		want = append(want, neighbour{iface: 2, mac: hostMAC, addr: netip.MustParseAddr(fmt.Sprintf("fe80::%x", i))})
@@ -97,9 +97,35 @@ func TestParseNeighbours(t *testing.T) {
 		t.Errorf("got %v, %v\nwant %v", got, err, want)
 	}
 	for n := range dump { // no panic on any length
-		_, _ = parseNeighbours(dump[:n:n])
+		_, _ = parseNeighbours(dump[:n:n], unix.AF_INET6)
 	}
 	if _, err := readNeighbours(); err != nil {
+		t.Errorf("reading the kernel table: %v", err)
+	}
+}
+
+func TestParseIPv4Neighbours(t *testing.T) {
+	entry := func(last byte) map[uint16][]byte {
+		return map[uint16][]byte{unix.NDA_DST: {192, 0, 2, last}, unix.NDA_LLADDR: mac(hostMAC), unix.NDA_CACHEINFO: cacheInfo(0, 0, 0)}
+	}
+	var dump []byte
+	for i, state := range []uint16{unix.NUD_REACHABLE, unix.NUD_STALE, unix.NUD_DELAY, unix.NUD_PROBE,
+		unix.NUD_INCOMPLETE, unix.NUD_FAILED, unix.NUD_NOARP, unix.NUD_PERMANENT, unix.NUD_NONE} {
+		dump = append(dump, neighbourMsg(unix.AF_INET, 2, state, 0, entry(byte(i+1)))...)
+	}
+	longAddr := entry(20)
+	longAddr[unix.NDA_DST] = ip6("fe80::")
+	dump = append(dump, neighbourMsg(unix.AF_INET, 2, unix.NUD_REACHABLE, 0, longAddr)...)
+	dump = append(dump, neighbourMsg(unix.AF_INET6, 2, unix.NUD_REACHABLE, 0, longAddr)...)
+
+	n := func(addr string, stale, waiting bool) neighbour {
+		return neighbour{iface: 2, mac: hostMAC, addr: netip.MustParseAddr(addr), stale: stale, waiting: waiting}
+	}
+	want := []neighbour{n("192.0.2.1", false, false), n("192.0.2.2", true, false), n("192.0.2.3", false, true), n("192.0.2.4", false, true)}
+	if got, err := parseNeighbours(dump, unix.AF_INET); err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, %v\nwant %v", got, err, want)
+	}
+	if _, err := IPv4Neighbours(); err != nil {
 		t.Errorf("reading the kernel table: %v", err)
 	}
 }

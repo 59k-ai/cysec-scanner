@@ -6,6 +6,7 @@ package discovery
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"slices"
 	"sort"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/59k-ai/cysec-scanner/internal/capabilities"
+	"github.com/59k-ai/cysec-scanner/internal/l2"
 	"github.com/59k-ai/cysec-scanner/internal/netutil"
 	"github.com/59k-ai/cysec-scanner/internal/scanstate"
 	"github.com/59k-ai/cysec-scanner/payload"
@@ -21,13 +23,15 @@ import (
 // TestMain defaults the hostname-resolver seams to no-ops so Run-based tests do
 // no real DNS/mDNS/NetBIOS network I/O, and empties the own-interface MAC seam
 // so no test reads the developer machine's real interfaces (a fixture subnet can
-// be the developer's own LAN). Tests that need either override the seams
+// be the developer's own LAN). The neighbour state is unreadable by default, so
+// that the ARP table of a test counts as it is. Tests that need either override the seams
 // explicitly and restore them.
 func TestMain(m *testing.M) {
 	resolveRDNS = func(context.Context, string, time.Duration) string { return "" }
 	resolveMDNS = func(context.Context, string, time.Duration) string { return "" }
 	resolveNetBIOS = func(context.Context, string, time.Duration) netutil.NetBIOSStatus { return netutil.NetBIOSStatus{} }
 	localInterfaceMACs = func() map[string]string { return map[string]string{} }
+	neighbours = func() ([]l2.IPv4Neighbour, error) { return nil, errors.New("no neighbour state in this test") }
 	os.Exit(m.Run())
 }
 

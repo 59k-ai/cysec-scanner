@@ -85,6 +85,15 @@ func TestWindowsNeighbourTable(t *testing.T) {
 			t.Errorf("entry not in Get-NetNeighbor: %s", key)
 		}
 	}
+	v4, err := IPv4Neighbours()
+	if err != nil {
+		t.Errorf("IPv4 neighbours: %v", err)
+	}
+	for _, n := range v4 {
+		if !n.Addr.Is4() {
+			t.Errorf("%s among the IPv4 neighbours", n.Addr)
+		}
+	}
 	routes := powershell(t, "Get-NetRoute | Where-Object DestinationPrefix -eq '0.0.0.0/0' | Select-Object ifIndex,NextHop")
 	// The CI runner has a gateway, so there a check that did not run is a failure.
 	missed := t.Logf

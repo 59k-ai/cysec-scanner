@@ -11,6 +11,20 @@ The engine reads MAC addresses (and from them the vendor) from the operating
 system's neighbour (ARP) cache after the host sweep. On Linux that is
 `/proc/net/arp`, on Windows `arp -a`; both are readable without extra rights.
 
+A host that did not answer the ping is listed from that cache only if the
+operating system has confirmed its entry (state "reachable"). The system keeps
+the entry of a device that was switched off, and the ping makes it check that
+entry, which takes some seconds. If such a check is still open after the sweep,
+the run waits for it, up to 8 seconds; otherwise it does not wait. The state comes
+from netlink on Linux and `GetIpNetTable2` on Windows, without extra rights and
+without sending anything.
+
+- An entry stays confirmed for up to about 45 seconds. A device that was switched
+  off less than that before the run can still be listed.
+- A static entry is never confirmed, so it lists no host that did not answer.
+- Where the state cannot be read, which is always so on macOS, every entry in the
+  scope counts, and a device that is gone can be listed as long as it has one.
+
 The scanning machine's own addresses are never in its own neighbour cache. For
 a result that is one of the machine's own IPv4 addresses, the engine takes the
 MAC from the interface that carries the address, read from the operating

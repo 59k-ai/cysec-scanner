@@ -43,6 +43,8 @@ const (
 // "not observed" (fully null), which is indistinguishable from a routed host
 // unless an L2 probe is known to have been attempted.
 //
+// The caller has removed the entries that prove nothing (dropUnconfirmed).
+//
 // In order it (1) harvests hosts that answered ARP but stayed ICMP-silent into
 // the set — but ONLY those within the resolved scan scope — (2) assigns
 // mac_address/mac_vendor from the ARP entry and the embedded OUI registry,
