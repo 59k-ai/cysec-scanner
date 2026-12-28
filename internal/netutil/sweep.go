@@ -110,10 +110,15 @@ func SweepObserved(ctx context.Context, cidrs []string, caps capabilities.Capabi
 // yields zero hosts rather than erroring — the unprivileged default degrades
 // gracefully (ENG-06).
 func defaultPinger(caps capabilities.Capabilities) PingFunc {
-	if !caps.UnprivilegedICMP && !caps.SystemPing {
+	if !CanPing(caps) {
 		return nil
 	}
 	return pingHost
+}
+
+// CanPing reports whether the default sweep can probe at all.
+func CanPing(caps capabilities.Capabilities) bool {
+	return caps.UnprivilegedICMP || caps.SystemPing
 }
 
 // enumerateHosts expands the scope tokens into probe-target IPs. For prefixes

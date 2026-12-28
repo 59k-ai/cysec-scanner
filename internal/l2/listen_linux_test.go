@@ -72,6 +72,7 @@ func TestParseNeighbours(t *testing.T) {
 	gone, noAge := entry(26), entry(27)
 	gone[unix.NDA_CACHEINFO] = cacheInfo(61*time.Minute, 0, 61*time.Minute)
 	delete(noAge, unix.NDA_CACHEINFO)
+	dump = append(dump, neighbourMsg(unix.AF_INET6, 2, unix.NUD_INCOMPLETE, 0, noMAC)...)
 	for _, m := range []map[uint16][]byte{noMAC, longMAC, shortAddr, gone, noAge} {
 		dump = append(dump, neighbourMsg(unix.AF_INET6, 2, unix.NUD_REACHABLE, 0, m)...)
 	}
@@ -113,6 +114,12 @@ func TestParseIPv4Neighbours(t *testing.T) {
 		unix.NUD_INCOMPLETE, unix.NUD_FAILED, unix.NUD_NOARP, unix.NUD_PERMANENT, unix.NUD_NONE} {
 		dump = append(dump, neighbourMsg(unix.AF_INET, 2, state, 0, entry(byte(i+1)))...)
 	}
+	// Asked again after a failure: the kernel reports no MAC.
+	again, empty := entry(10), entry(11)
+	delete(again, unix.NDA_LLADDR)
+	delete(empty, unix.NDA_LLADDR)
+	dump = append(dump, neighbourMsg(unix.AF_INET, 2, unix.NUD_INCOMPLETE, 0, again)...)
+	dump = append(dump, neighbourMsg(unix.AF_INET, 2, unix.NUD_REACHABLE, 0, empty)...)
 	longAddr := entry(20)
 	longAddr[unix.NDA_DST] = ip6("fe80::")
 	dump = append(dump, neighbourMsg(unix.AF_INET, 2, unix.NUD_REACHABLE, 0, longAddr)...)
@@ -121,7 +128,8 @@ func TestParseIPv4Neighbours(t *testing.T) {
 	n := func(addr string, stale, waiting bool) neighbour {
 		return neighbour{iface: 2, mac: hostMAC, addr: netip.MustParseAddr(addr), stale: stale, waiting: waiting}
 	}
-	want := []neighbour{n("192.0.2.1", false, false), n("192.0.2.2", true, false), n("192.0.2.3", false, true), n("192.0.2.4", false, true)}
+	want := []neighbour{n("192.0.2.1", false, false), n("192.0.2.2", true, false), n("192.0.2.3", false, true), n("192.0.2.4", false, true), n("192.0.2.5", false, true), n("192.0.2.10", false, true)}
+	want[5].mac = ""
 	if got, err := parseNeighbours(dump, unix.AF_INET); err != nil || !reflect.DeepEqual(got, want) {
 		t.Errorf("got %v, %v\nwant %v", got, err, want)
 	}

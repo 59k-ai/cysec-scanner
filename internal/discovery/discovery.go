@@ -157,9 +157,13 @@ func RunScope(ctx context.Context, st *scanstate.ScanState, caps capabilities.Ca
 	//
 	// Of the hosts that did not answer, only those the system has confirmed are
 	// left in the table: a device that was switched off keeps its entry for a while.
+	// Without a way to ping, nothing made the system check its entries, so a stale
+	// one says nothing about the host and all of them count.
 	if caps.ARPCache {
 		arp := arpTable()
-		dropUnconfirmed(ctx, arp, entries, scope, confirmed)
+		if netutil.CanPing(caps) {
+			dropUnconfirmed(ctx, arp, entries, scope, confirmed)
+		}
 		enrichL2(entries, arp, scope, localNetworks())
 	}
 

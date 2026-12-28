@@ -14,8 +14,10 @@ import (
 
 const (
 	// watchEvery is how often the neighbour table is read during the sweep. An
-	// entry stays confirmed for at least 15 seconds and is then checked for 8, so
-	// neither can be missed.
+	// entry stays confirmed for at least 15 seconds, and the check of one whose
+	// device is gone takes 8, so neither can fall between two reads. How long an
+	// entry has been confirmed when the sweep starts is not known, hence the read
+	// before it.
 	watchEvery = 5 * time.Second
 	// settleEvery is how often it is read while an entry is being checked.
 	settleEvery = time.Second
@@ -52,14 +54,16 @@ func (c confirmations) read() (checking map[string]bool, err error) {
 	return checking, nil
 }
 
-// watchNeighbours reads the table until stop is called, which returns what was
-// confirmed. A large sweep takes longer than an entry stays confirmed, so at its
-// end a silent host that was there can be stale again.
+// watchNeighbours reads the table at once and then until stop is called, which
+// returns what was confirmed. A confirmed entry can turn stale during the sweep,
+// and a ping sent before that does not make the system check it, so at the end a
+// silent host that is there would look like one that is gone.
 func watchNeighbours(caps capabilities.Capabilities) (stop func() confirmations) {
 	c := confirmations{}
 	if !caps.ARPCache {
 		return func() confirmations { return c }
 	}
+	_, _ = c.read() // dropUnconfirmed handles an error
 	end, ended := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(ended)
@@ -70,7 +74,7 @@ func watchNeighbours(caps capabilities.Capabilities) (stop func() confirmations)
 			case <-end:
 				return
 			case <-tick.C:
-				_, _ = c.read() // dropUnconfirmed handles an error
+				_, _ = c.read()
 			}
 		}
 	}()

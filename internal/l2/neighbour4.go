@@ -12,9 +12,9 @@ const SettleTime = settleTime
 // neither Confirmed nor Checking is stale.
 type IPv4Neighbour struct {
 	Addr      netip.Addr
-	MAC       string
-	Confirmed bool // the system knows that the neighbour is there
-	Checking  bool // it has used an old entry and is finding out
+	MAC       string // can be empty while Checking
+	Confirmed bool   // the system knows that the neighbour is there
+	Checking  bool   // it has used an old entry and is finding out
 }
 
 // IPv4Neighbours reads the kernel's IPv4 neighbours with their state, for the

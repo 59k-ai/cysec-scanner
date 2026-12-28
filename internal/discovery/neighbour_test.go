@@ -28,7 +28,7 @@ const (
 // of the run.
 type phase struct {
 	from  time.Duration
-	state string // "confirmed", "checking", "stale", "failed", or "" for no entry
+	state string // "confirmed", "checking", "stale", "failed", "empty" (asked, never answered), or "" for no entry
 	mac   string
 }
 
@@ -42,6 +42,7 @@ type neighbourRun struct {
 	table   map[string][]phase
 	readErr func(time.Duration) error // may be nil
 	cancel  time.Duration             // 0 is never
+	noPing  bool                      // the system has no way to ping
 
 	reads int
 	took  time.Duration // without the sweep
@@ -75,7 +76,7 @@ func (r *neighbourRun) run(t *testing.T) map[string]string {
 		arpTable = func() map[string]string {
 			out := map[string]string{}
 			for ip := range r.table {
-				if p := now(ip); p.state != "" {
+				if p := now(ip); p.state != "" && p.state != "empty" {
 					out[ip] = p.mac
 				}
 			}
@@ -94,7 +95,7 @@ func (r *neighbourRun) run(t *testing.T) map[string]string {
 				// A failed entry has no MAC here, but Linux keeps it in the ARP table.
 				if p := now(ip); p.state != "" && p.state != "failed" {
 					out = append(out, l2.IPv4Neighbour{Addr: netip.MustParseAddr(ip), MAC: p.mac,
-						Confirmed: p.state == "confirmed", Checking: p.state == "checking"})
+						Confirmed: p.state == "confirmed", Checking: p.state == "checking" || p.state == "empty"})
 				}
 			}
 			return out, nil
@@ -105,7 +106,7 @@ func (r *neighbourRun) run(t *testing.T) map[string]string {
 			time.AfterFunc(r.cancel, cancel)
 		}
 		st := scanstate.New("full", "engine/test")
-		if err := RunScope(ctx, st, capabilities.Capabilities{ARPCache: true}, []string{"10.0.0.0/24"}); err != nil {
+		if err := RunScope(ctx, st, capabilities.Capabilities{ARPCache: true, SystemPing: !r.noPing}, []string{"10.0.0.0/24"}); err != nil {
 			t.Fatalf("RunScope: %v", err)
 		}
 		r.took = time.Since(began) - r.sweep
@@ -151,6 +152,18 @@ func TestSilentHostNeedsConfirmation(t *testing.T) {
 		"stale": {
 			run: neighbourRun{table: map[string][]phase{ip: always("stale", macOne)}},
 		},
+		"confirmed at the start, stale before a short sweep ends": {
+			run:  neighbourRun{sweep: 3 * time.Second, table: map[string][]phase{ip: {{0, "confirmed", macOne}, {2 * time.Second, "stale", macOne}}}},
+			want: listed,
+		},
+		"confirmed at the start, stale before the second read": {
+			run:  neighbourRun{sweep: 9 * time.Second, table: map[string][]phase{ip: {{0, "confirmed", macOne}, {2 * time.Second, "stale", macOne}}}},
+			want: listed,
+		},
+		"stale, but nothing could be pinged": {
+			run:  neighbourRun{table: map[string][]phase{ip: always("stale", macOne)}, noPing: true},
+			want: listed,
+		},
 		"confirmed early in a long sweep, stale at its end": {
 			run:  neighbourRun{sweep: time.Minute, table: map[string][]phase{ip: {{0, "confirmed", macOne}, {15 * time.Second, "stale", macOne}}}},
 			want: listed,
@@ -192,18 +205,19 @@ func TestSilentHostNeedsConfirmation(t *testing.T) {
 }
 
 // A host that answered keeps the MAC of its entry whatever the state, and neither
-// it nor an entry outside the scope makes the run wait.
+// it, nor an entry outside the scope, nor an address without a device makes the
+// run wait.
 func TestNothingToConfirm(t *testing.T) {
 	for _, state := range []string{"confirmed", "stale", "checking"} {
 		r := neighbourRun{live: []string{"10.0.0.5"}, table: map[string][]phase{
-			"10.0.0.5": always(state, macOne), "192.168.1.50": always("checking", macTwo),
+			"10.0.0.5": always(state, macOne), "192.168.1.50": always("checking", macTwo), "10.0.0.60": always("empty", ""),
 		}}
 		got := r.run(t)
 		if want := map[string]string{"10.0.0.5": "mac:" + macOne}; !maps.Equal(got, want) {
 			t.Errorf("%s: listed %v, want %v", state, got, want)
 		}
-		if r.took != 0 || r.reads != 0 {
-			t.Errorf("%s: took %s and %d reads, want none", state, r.took, r.reads)
+		if r.took != 0 || r.reads != 1 { // the one before the sweep
+			t.Errorf("%s: took %s and %d reads, want 0s and 1", state, r.took, r.reads)
 		}
 	}
 }
@@ -219,5 +233,22 @@ func TestConfirmationIsPerHost(t *testing.T) {
 	want := map[string]string{"10.0.0.5": "mac:" + macTwo, "10.0.0.50": "mac:" + macOne}
 	if !maps.Equal(got, want) {
 		t.Errorf("listed %v, want %v", slices.Sorted(maps.Keys(got)), want)
+	}
+}
+
+// An address can have an entry on two interfaces: confirmed on one is enough.
+func TestAddressOnTwoInterfaces(t *testing.T) {
+	orig := neighbours
+	defer func() { neighbours = orig }()
+	addr := netip.MustParseAddr("10.0.0.50")
+	list := []l2.IPv4Neighbour{{Addr: addr, MAC: macOne, Confirmed: true}, {Addr: addr, MAC: macTwo, Checking: true}}
+	for range 2 {
+		neighbours = func() ([]l2.IPv4Neighbour, error) { return list, nil }
+		c := confirmations{}
+		checking, err := c.read()
+		if err != nil || len(checking) != 0 || !maps.Equal(c, confirmations{"10.0.0.50": macOne}) {
+			t.Errorf("%v: confirmed %v, checking %v, %v", list, c, checking, err)
+		}
+		slices.Reverse(list)
 	}
 }
