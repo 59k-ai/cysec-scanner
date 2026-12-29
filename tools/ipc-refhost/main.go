@@ -77,6 +77,13 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		script = s
 	}
 
+	// Registered before the token file, the socket and the READY line exist: a
+	// harness may signal as soon as it sees READY, and an unhandled SIGTERM
+	// would kill the process without the clean exit it promises.
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigs)
+
 	release, err := acquireLock(*address)
 	if err != nil {
 		return fail("lock", err)
@@ -128,9 +135,6 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "READY %s\n", *address)
 
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(sigs)
 	eof := make(chan struct{})
 	if *exitOnEOF {
 		go func() {
