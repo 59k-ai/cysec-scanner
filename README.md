@@ -206,7 +206,13 @@ one of them, so 10.0.0.0/7 is refused.
   `os_ttl_family` evidence and hint as discovery's ping reply
   (`scanner.TTLFamily` is the mapping); call it before `RecordOpenPorts`, as
   the classifier reads the family when it classifies the ports. It sends
-  nothing.
+  nothing. `ScanContext.ReadHTTPBanners` repeats the built-in port stage's
+  read on recorded plain-HTTP ports (80, 8080, 8008, 9000): one
+  `HEAD / HTTP/1.0` request per port at the address `PortTarget` gives, within
+  the polite timing limits. It records nothing; hand the texts to
+  `RecordOpenPorts` as `OpenPort.Banner`, so a device that names itself on its
+  web port is classified as after a built-in scan. No call here opens a
+  listening socket.
 
 ## Downloads
 
