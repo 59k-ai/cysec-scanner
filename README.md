@@ -201,7 +201,12 @@ one of them, so 10.0.0.0/7 is refused.
   and, for IPv4, one mDNS question to the local multicast group and one
   NetBIOS node-status datagram to UDP port 137 of the host, at most half a
   second each. Only recorded assets with an address in the scope are asked,
-  and the call writes nothing to them.
+  and the call writes nothing to them. A reply TTL the other tool measured is
+  recorded with `ScanContext.RecordReplyTTL`, which gives the asset the same
+  `os_ttl_family` evidence and hint as discovery's ping reply
+  (`scanner.TTLFamily` is the mapping); call it before `RecordOpenPorts`, as
+  the classifier reads the family when it classifies the ports. It sends
+  nothing.
 
 ## Downloads
 

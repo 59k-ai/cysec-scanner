@@ -100,8 +100,8 @@ func TestTTLFamily(t *testing.T) {
 		{1000, ""},
 	}
 	for _, tc := range cases {
-		if got := ttlFamily(tc.ttl); got != tc.want {
-			t.Errorf("ttlFamily(%d) = %q, want %q", tc.ttl, got, tc.want)
+		if got := TTLFamily(tc.ttl); got != tc.want {
+			t.Errorf("TTLFamily(%d) = %q, want %q", tc.ttl, got, tc.want)
 		}
 	}
 }
