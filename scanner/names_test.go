@@ -171,6 +171,11 @@ func TestLookupNamesStopsAtLimitAndOnCancel(t *testing.T) {
 		if len(got) != 0 {
 			t.Errorf("%s: result = %v, want empty", name, got)
 		}
+		// The started lookups may still be on their way into the fake.
+		for wait := time.Now().Add(2 * time.Second); int(started.Load()) < want && time.Now().Before(wait); {
+			time.Sleep(5 * time.Millisecond)
+		}
+		time.Sleep(20 * time.Millisecond)
 		if n := int(started.Load()); n != want {
 			t.Errorf("%s: lookups started = %d, want %d", name, n, want)
 		}
