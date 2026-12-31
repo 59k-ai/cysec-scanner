@@ -54,7 +54,7 @@ func LookupName(ctx context.Context, ip string) Name {
 	var n Name
 	rdns := resolveRDNS(ctx, ip, rdnsTimeout)
 	mdns, netbios := "", ""
-	if addr, err := netip.ParseAddr(ip); err == nil && addr.Unmap().Is4() {
+	if addr, err := netip.ParseAddr(ip); err == nil && (addr.Is4() || addr.Is4In6()) {
 		mdns = resolveMDNS(ctx, ip, mdnsTimeout)
 		nbstat := resolveNetBIOS(ctx, ip, netbiosTimeout)
 		netbios = nbstat.Name

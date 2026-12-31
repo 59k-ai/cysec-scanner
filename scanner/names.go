@@ -78,7 +78,10 @@ func (sc *ScanContext) LookupNames(ctx context.Context, externalIDs []string, op
 		if err != nil || !sc.inScope(addr) {
 			continue
 		}
-		jobs = append(jobs, job{id: id, ip: addr.Unmap().String()})
+		if addr.Is4In6() { // looked up in its IPv4 form
+			addr = netip.AddrFrom4(addr.As4())
+		}
+		jobs = append(jobs, job{id: id, ip: addr.String()})
 	}
 	if len(jobs) == 0 || ctx.Err() != nil {
 		return out
