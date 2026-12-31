@@ -5,6 +5,7 @@ package discovery
 
 import (
 	"context"
+	"net/netip"
 	"sort"
 	"time"
 
@@ -28,13 +29,58 @@ const (
 	netbiosTimeout = 500 * time.Millisecond
 )
 
+// Name is what the three hostname resolvers answered for one address. Name is
+// the first non-empty answer in the rDNS -> mDNS -> NetBIOS precedence order and
+// "" when nothing answered. RDNS, MDNS and NetBIOS say which resolvers returned a
+// name, independent of precedence. NetBIOSMAC is the unit ID of the NetBIOS
+// node-status reply as a validated unicast MAC, or "".
+type Name struct {
+	Name       string
+	RDNS       bool
+	MDNS       bool
+	NetBIOS    bool
+	NetBIOSMAC string
+}
+
+// LookupName asks the three hostname resolvers for ip, one after the other, each
+// under its own short timeout and ctx. mDNS and NetBIOS are asked for IPv4
+// addresses only: the mDNS reverse query is an in-addr.arpa name, and NetBIOS
+// over TCP/IP has no IPv6 transport, so nothing is sent for an IPv6 address
+// beyond the PTR question. The answers are sanitized by the resolvers.
+//
+// It is the per-host lookup of the discovery stage, shared with callers that
+// recorded the host some other way.
+func LookupName(ctx context.Context, ip string) Name {
+	var n Name
+	rdns := resolveRDNS(ctx, ip, rdnsTimeout)
+	mdns, netbios := "", ""
+	if addr, err := netip.ParseAddr(ip); err == nil && addr.Unmap().Is4() {
+		mdns = resolveMDNS(ctx, ip, mdnsTimeout)
+		nbstat := resolveNetBIOS(ctx, ip, netbiosTimeout)
+		netbios = nbstat.Name
+		n.NetBIOSMAC = nbstat.MAC
+	}
+	n.RDNS = rdns != ""
+	n.MDNS = mdns != ""
+	n.NetBIOS = netbios != ""
+	switch {
+	case rdns != "":
+		n.Name = rdns
+	case mdns != "":
+		n.Name = mdns
+	case netbios != "":
+		n.Name = netbios
+	}
+	return n
+}
+
 // enrichHostnames resolves a hostname for each collected host and records which
-// resolvers answered. For every host it queries all three resolvers (honoring
-// ctx), sets the asset hostname from the first non-empty result in the
-// rDNS -> mDNS -> NetBIOS precedence order, and sets a per-resolver hit flag for
-// EACH resolver that returned a name — independent of precedence. A host where
-// nothing answered keeps an empty hostname and all three flags false, leaving the
-// payload strict-valid.
+// resolvers answered. For every host it runs LookupName (honoring ctx), sets the
+// asset hostname from the first non-empty result in the rDNS -> mDNS -> NetBIOS
+// precedence order, and sets a per-resolver hit flag for EACH resolver that
+// returned a name — independent of precedence. A host where nothing answered
+// keeps an empty hostname and all three flags false, leaving the payload
+// strict-valid.
 //
 // NetBIOS also answers with a unit ID, used as the host's MAC (and vendor) only
 // when the ARP cache gave none; see the comment at the assignment below.
@@ -59,22 +105,12 @@ func enrichHostnames(ctx context.Context, entries map[string]hostEntry) {
 		}
 		e := entries[id]
 
-		rdns := resolveRDNS(ctx, e.ip, rdnsTimeout)
-		mdns := resolveMDNS(ctx, e.ip, mdnsTimeout)
-		nbstat := resolveNetBIOS(ctx, e.ip, netbiosTimeout)
-		netbios := nbstat.Name
-
-		e.rdnsHit = rdns != ""
-		e.mdnsHit = mdns != ""
-		e.netbiosHit = netbios != ""
-
-		switch {
-		case rdns != "":
-			e.hostname = rdns
-		case mdns != "":
-			e.hostname = mdns
-		case netbios != "":
-			e.hostname = netbios
+		n := LookupName(ctx, e.ip)
+		e.rdnsHit = n.RDNS
+		e.mdnsHit = n.MDNS
+		e.netbiosHit = n.NetBIOS
+		if n.Name != "" {
+			e.hostname = n.Name
 		}
 
 		// The node-status unit ID is a fallback MAC source for a host the ARP
@@ -83,8 +119,8 @@ func enrichHostnames(ctx context.Context, entries map[string]hostEntry) {
 		// answered. A routed or off-segment host keeps a null MAC (DISC-03). The
 		// value is self-reported, so the external id is not re-keyed to it and
 		// classification evidence records its source.
-		if e.mac == nil && !e.routed && nbstat.MAC != "" && ipInAnyCIDR(e.ip, local) {
-			m := nbstat.MAC
+		if e.mac == nil && !e.routed && n.NetBIOSMAC != "" && ipInAnyCIDR(e.ip, local) {
+			m := n.NetBIOSMAC
 			e.mac = &m
 			e.macVendor = oui.LookupVendor(m)
 			e.macFromNetBIOS = true

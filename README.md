@@ -196,6 +196,12 @@ one of them, so 10.0.0.0/7 is refused.
   asset it leaves out carries `port_scan: not_scanned` and a `port_scan_reason`
   in its classification evidence. If the port scan is interrupted, assets it did
   not finish carry `port_scan: partial` or `not_scanned` with reason `failed`.
+- Consumers that find hosts with another tool can name them as discovery
+  does (`ScanContext.LookupNames`): a PTR question to the system's resolver
+  and, for IPv4, one mDNS question to the local multicast group and one
+  NetBIOS node-status datagram to UDP port 137 of the host, at most half a
+  second each. Only recorded assets with an address in the scope are asked,
+  and the call writes nothing to them.
 
 ## Downloads
 
