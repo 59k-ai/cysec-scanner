@@ -41,12 +41,30 @@ func TestResolve(t *testing.T) {
 	orig := lookupAddr
 	defer func() { lookupAddr = orig }()
 
-	t.Run("hit returns first sanitized PTR", func(t *testing.T) {
+	t.Run("hit returns a sanitized PTR", func(t *testing.T) {
 		lookupAddr = func(context.Context, string) ([]string, error) {
 			return []string{"myhost.example.com.", "second.example.com."}, nil
 		}
 		if got := ReverseDNS(context.Background(), "10.0.0.1", time.Second); got != "myhost.example.com" {
 			t.Errorf("ReverseDNS hit = %q, want myhost.example.com", got)
+		}
+	})
+
+	t.Run("several PTR names give the alphabetically first", func(t *testing.T) {
+		lookupAddr = func(context.Context, string) ([]string, error) {
+			return []string{"b.example.", "a.example."}, nil
+		}
+		if got := ReverseDNS(context.Background(), "10.0.0.1", time.Second); got != "a.example" {
+			t.Errorf("ReverseDNS several = %q, want a.example", got)
+		}
+	})
+
+	t.Run("a name that cleans to nothing is skipped", func(t *testing.T) {
+		lookupAddr = func(context.Context, string) ([]string, error) {
+			return []string{".", "b.example."}, nil
+		}
+		if got := ReverseDNS(context.Background(), "10.0.0.1", time.Second); got != "b.example" {
+			t.Errorf("ReverseDNS empty first = %q, want b.example", got)
 		}
 	})
 
