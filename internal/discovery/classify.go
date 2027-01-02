@@ -3,7 +3,10 @@
 
 package discovery
 
-import "github.com/59k-ai/cysec-scanner/payload"
+import (
+	"github.com/59k-ai/cysec-scanner/internal/scanstate"
+	"github.com/59k-ai/cysec-scanner/payload"
+)
 
 // Classification-evidence shaping (DISC-05). This enrichment runs LAST in the
 // discovery run — after Layer-2 and hostname enrichment — and ASSEMBLES each
@@ -59,7 +62,7 @@ const (
 // os_ttl_family evidence resolves onto its TTL slot.
 const osFamilyUnixLike = "unix-like"
 
-// ttlFamily maps a best-effort reply TTL onto a coarse OS family. The brackets
+// TTLFamily maps a best-effort reply TTL onto a coarse OS family. The brackets
 // are the common initial-TTL defaults (≤64 unix-like, ≤128 windows, ≤255
 // network device). TTL 64 is the default for Linux, macOS, iOS/iPadOS, the BSDs
 // and most embedded stacks alike, so that bucket can only honestly claim
@@ -68,7 +71,7 @@ const osFamilyUnixLike = "unix-like"
 // (a distro-tagged SSH banner, an Apple OUI). The result is a LOW-CONFIDENCE hint
 // only — a reply TTL is attacker-spoofable (Pitfall 7) — and an absent (≤0) or
 // out-of-range (>255) TTL collapses to "" rather than crashing.
-func ttlFamily(ttl int) string {
+func TTLFamily(ttl int) string {
 	switch {
 	case ttl <= 0:
 		return ""
@@ -81,6 +84,49 @@ func ttlFamily(ttl int) string {
 	default:
 		return ""
 	}
+}
+
+// ApplyReplyTTL records the TTL of a reply from a's address the way classifyAsset
+// records the sweep's reply TTL: os_ttl_family evidence with TTLFamily(ttl) and,
+// when a has neither an operating_system nor an os_fingerprint_hint, that family
+// as the hint. A family already in the evidence stays, and a TTL without a
+// family changes nothing; changed reports whether a was written.
+//
+// a.Classification is replaced by a changed copy, never written in place, so
+// snapshots that share it are left alone. A missing classification is created as
+// classifyAsset creates it, with the asset's type or "unknown".
+func ApplyReplyTTL(a *payload.AssetItem, ttl int) (changed bool) {
+	fam := TTLFamily(ttl)
+	if fam == "" {
+		return false
+	}
+	if a.Classification != nil && a.Classification.Evidence[evidenceKeyOSTTLFamily] != "" {
+		return false
+	}
+	c := scanstate.CopyClassification(a.Classification)
+	if c == nil {
+		t := a.AssetType
+		if t == "" {
+			t = assetTypeUnknown
+		}
+		c = &payload.ClassificationEvidence{
+			AssetType:  t,
+			Confidence: classifyConfidenceLow,
+			RuleName:   discoveryRuleName,
+		}
+	}
+	if c.Evidence == nil {
+		c.Evidence = map[string]string{}
+	}
+	if c.SecurityFlags == nil {
+		c.SecurityFlags = []string{}
+	}
+	c.Evidence[evidenceKeyOSTTLFamily] = fam
+	if a.OperatingSystem == "" && a.OSFingerprintHint == "" {
+		a.OSFingerprintHint = fam
+	}
+	a.Classification = c
+	return true
 }
 
 // classifyAsset assembles the asset's classification_evidence from the signals
@@ -108,7 +154,7 @@ func classifyAsset(a *payload.AssetItem, e hostEntry) {
 	if e.macVendor != nil && *e.macVendor != "" {
 		c.Evidence[evidenceKeyMACVendor] = *e.macVendor
 	}
-	if fam := ttlFamily(e.ttl); fam != "" {
+	if fam := TTLFamily(e.ttl); fam != "" {
 		c.Evidence[evidenceKeyOSTTLFamily] = fam
 		a.OSFingerprintHint = fam
 	}

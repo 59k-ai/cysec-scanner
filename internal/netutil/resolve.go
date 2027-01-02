@@ -26,18 +26,27 @@ const maxHostnameLen = 253
 // so tests drive resolution deterministically without real network lookups.
 var lookupAddr = net.DefaultResolver.LookupAddr
 
-// ReverseDNS returns the first PTR name for a resolvable IP, sanitized, and ""
-// for an unresolvable IP or on timeout. The lookup runs under the smaller of the
-// caller's context deadline and the given per-lookup timeout, so one slow host
-// never stalls the sweep.
+// ReverseDNS returns a PTR name for a resolvable IP, sanitized, and "" for an
+// unresolvable IP or on timeout. With several PTR names it returns the
+// alphabetically first that is not empty after sanitizing: a DNS server may
+// reorder its answers between queries, and repeated scans of the same network
+// must agree on a host's name. The lookup runs under the smaller of the caller's
+// context deadline and the given per-lookup timeout, so one slow host never
+// stalls the sweep.
 func ReverseDNS(ctx context.Context, ip string, timeout time.Duration) string {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	names, err := lookupAddr(ctx, ip)
-	if err != nil || len(names) == 0 {
+	if err != nil {
 		return ""
 	}
-	return sanitizeHostname(names[0])
+	best := ""
+	for _, n := range names {
+		if s := sanitizeHostname(n); s != "" && (best == "" || s < best) {
+			best = s
+		}
+	}
+	return best
 }
 
 // SanitizeHostname is the hostname sanitiser for names learned outside this

@@ -169,3 +169,54 @@ func TestConsumerReplacesStages(t *testing.T) {
 		t.Errorf("security_flags = %v", got)
 	}
 }
+
+// TestPublicLookupsSendNothingHere proves a separate module can use the name
+// lookup, the reply-TTL record and the HTTP banner read on an asset it recorded,
+// in a run where none of them has anything to send: the lookup gets a context
+// that has already ended, and the asset has no HTTP port.
+func TestPublicLookupsSendNothingHere(t *testing.T) {
+	ip := strings.TrimSuffix(consumerScope[0], "/32")
+	id := "ip:" + ip
+	noop := func(context.Context, *scanner.ScanContext) error { return nil }
+	pl, err := scanner.Run(context.Background(), scanner.Config{
+		CIDRs:            consumerScope,
+		AllowPublicScope: true,
+		Replace: scanner.StageReplacements{
+			Discovery: func(ctx context.Context, sc *scanner.ScanContext) error {
+				if err := sc.AddAsset(payload.AssetItem{ExternalID: id, IPAddress: &ip, AssetType: "unknown"}); err != nil {
+					return err
+				}
+				if got := scanner.TTLFamily(64); got != "unix-like" {
+					t.Errorf("TTLFamily(64) = %q, want unix-like", got)
+				}
+				if err := sc.RecordReplyTTL(id, 64); err != nil {
+					t.Errorf("RecordReplyTTL: %v", err)
+				}
+				if err := sc.RecordOpenPorts(id, []scanner.OpenPort{{Port: 22}}); err != nil {
+					t.Errorf("RecordOpenPorts: %v", err)
+				}
+				ended, cancel := context.WithCancel(ctx)
+				cancel()
+				if got := sc.LookupNames(ended, []string{id}, scanner.NameLookup{}); len(got) != 0 {
+					t.Errorf("LookupNames with an ended context = %v, want empty", got)
+				}
+				if got := sc.ReadHTTPBanners(ctx, []string{id}); len(got) != 0 {
+					t.Errorf("ReadHTTPBanners without an HTTP port = %v, want empty", got)
+				}
+				return nil
+			},
+			Port:        noop,
+			Fingerprint: noop,
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("scanner.Run: %v", err)
+	}
+	assertStrictValid(t, pl)
+	if len(pl.Assets) != 1 || pl.Assets[0].AssetType != "server" {
+		t.Fatalf("assets = %+v, want one server", pl.Assets)
+	}
+	if got := pl.Assets[0].OSFingerprintHint; got != "unix-like" {
+		t.Errorf("os_fingerprint_hint = %q, want unix-like", got)
+	}
+}

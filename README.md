@@ -196,6 +196,23 @@ one of them, so 10.0.0.0/7 is refused.
   asset it leaves out carries `port_scan: not_scanned` and a `port_scan_reason`
   in its classification evidence. If the port scan is interrupted, assets it did
   not finish carry `port_scan: partial` or `not_scanned` with reason `failed`.
+- Consumers that find hosts with another tool can name them as discovery
+  does (`ScanContext.LookupNames`): a PTR question to the system's resolver
+  and, for IPv4, one mDNS question to the local multicast group and one
+  NetBIOS node-status datagram to UDP port 137 of the host, at most half a
+  second each. Only recorded assets with an address in the scope are asked,
+  and the call writes nothing to them. A reply TTL the other tool measured is
+  recorded with `ScanContext.RecordReplyTTL`, which gives the asset the same
+  `os_ttl_family` evidence and hint as discovery's ping reply
+  (`scanner.TTLFamily` is the mapping); call it before `RecordOpenPorts`, as
+  the classifier reads the family when it classifies the ports. It sends
+  nothing. `ScanContext.ReadHTTPBanners` repeats the built-in port stage's
+  read on recorded plain-HTTP ports (80, 8080, 8008, 9000): one
+  `HEAD / HTTP/1.0` request per port at the address `PortTarget` gives, within
+  the polite timing limits. It records nothing; hand the texts to
+  `RecordOpenPorts` as `OpenPort.Banner`, so a device that names itself on its
+  web port is classified as after a built-in scan. No call here opens a
+  listening socket.
 
 ## Downloads
 

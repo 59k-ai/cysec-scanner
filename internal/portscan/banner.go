@@ -72,6 +72,25 @@ func grabBanner(ctx context.Context, conn net.Conn, host string, port int, tier 
 	return bannerResult{Text: sanitizeBanner(raw)}
 }
 
+// ReadHTTPBanner repeats the read this stage makes on a plain-HTTP port it finds
+// open: it connects to host:port with dial, sends one "HEAD / HTTP/1.0" request
+// with the Host header grabBanner sends, and returns the status line and headers,
+// cut at maxBannerBytes and cleaned as every banner is. The read waits at most
+// tier.BannerTimeout; dial should honour ctx and tier.ConnectTimeout. ok is false,
+// and nothing is dialled, for a port outside the plain-HTTP set; a failed dial or
+// a silent port gives "" with ok true.
+func ReadHTTPBanner(ctx context.Context, dial func(ctx context.Context, network, address string) (net.Conn, error), host string, port int, tier Tier) (text string, ok bool) {
+	if !httpProbePorts[port] {
+		return "", false
+	}
+	_, b := probeWith(ctx, dial, host, port, tier)
+	return b.Text, true
+}
+
+// IsHTTPProbePort reports whether port is one of the plain-HTTP ports this stage
+// sends a HEAD request to.
+func IsHTTPProbePort(port int) bool { return httpProbePorts[port] }
+
 // sanitizeBanner strips non-printable control bytes from an untrusted banner,
 // keeping tab/CR/LF so a multi-line HTTP header block survives for the later
 // product parse, and trims surrounding whitespace. Dropping the other control

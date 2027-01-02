@@ -11,6 +11,8 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
+	"io"
 	"math/big"
 	"net"
 	"strconv"
@@ -402,4 +404,59 @@ func mustPort(t *testing.T, addr string) int {
 		t.Fatalf("atoi port: %v", err)
 	}
 	return n
+}
+
+func TestReadHTTPBannerSendsTheStageRequest(t *testing.T) {
+	const want = "HEAD / HTTP/1.0\r\nHost: 10.9.0.5\r\n\r\n"
+	got := make(chan string, 1)
+	var dialled string
+	dial := func(_ context.Context, network, address string) (net.Conn, error) {
+		dialled = network + " " + address
+		client, server := net.Pipe()
+		go func() {
+			defer server.Close()
+			buf := make([]byte, len(want))
+			n, _ := io.ReadFull(server, buf)
+			got <- string(buf[:n])
+			_, _ = server.Write([]byte("HTTP/1.0 200 OK\r\nServer: test\r\n\r\n"))
+		}()
+		return client, nil
+	}
+	text, ok := ReadHTTPBanner(context.Background(), dial, "10.9.0.5", 80, bannerTier())
+	if !ok || text != "HTTP/1.0 200 OK\r\nServer: test" {
+		t.Errorf("ReadHTTPBanner = %q, %v, want the cleaned answer and true", text, ok)
+	}
+	if dialled != "tcp 10.9.0.5:80" {
+		t.Errorf("dialled %q, want tcp 10.9.0.5:80", dialled)
+	}
+	if req := <-got; req != want {
+		t.Errorf("request = %q, want %q", req, want)
+	}
+}
+
+func TestReadHTTPBannerOnlyPlainHTTPPorts(t *testing.T) {
+	dials := 0
+	dial := func(context.Context, string, string) (net.Conn, error) {
+		dials++
+		return nil, errors.New("refused")
+	}
+	for _, port := range []int{22, 443, 9100} {
+		if text, ok := ReadHTTPBanner(context.Background(), dial, "10.9.0.5", port, bannerTier()); ok || text != "" {
+			t.Errorf("port %d: %q, %v, want \"\", false", port, text, ok)
+		}
+	}
+	if dials != 0 {
+		t.Errorf("dialled %d times for ports outside the plain-HTTP set", dials)
+	}
+	if text, ok := ReadHTTPBanner(context.Background(), dial, "10.9.0.5", 8080, bannerTier()); !ok || text != "" {
+		t.Errorf("dial error: %q, %v, want \"\", true", text, ok)
+	}
+	for _, port := range []int{80, 8080, 8008, 9000} {
+		if !IsHTTPProbePort(port) {
+			t.Errorf("IsHTTPProbePort(%d) = false", port)
+		}
+	}
+	if IsHTTPProbePort(443) {
+		t.Error("IsHTTPProbePort(443) = true")
+	}
 }
